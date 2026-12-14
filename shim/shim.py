@@ -430,6 +430,20 @@ class Shim:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "status.html"), encoding="utf-8") as f:
             return web.Response(text=f.read(), content_type="text/html")
 
+    @staticmethod
+    def _serialize_worker(worker):
+        try:
+            data = asdict(worker)
+            if isinstance(data, dict):
+                return data
+        except TypeError:
+            pass
+        return {
+            "id": getattr(worker, "id", None),
+            "status": getattr(worker, "status", None),
+            "reqs_working": getattr(worker, "reqs_working", 0),
+        }
+
     async def info_json(self, request):
         """The status page's data: the worker's last /orch/info answer and its
         age, plus the autoscaler's worker list. Never sends anything to a
@@ -441,17 +455,29 @@ class Shim:
         ep_meta = await self._get_endpoint_meta()
         ep_state = self._extract_endpoint_state(ep_meta)
         paused = self._is_paused_state(ep_state)
+        ep_config = (
+            {
+                k: ep_meta[k]
+                for k in ("inactivity_timeout", "min_load", "max_workers", "cold_workers", "target_util")
+                if ep_meta.get(k) is not None
+            }
+            if isinstance(ep_meta, dict)
+            else {}
+        )
         out = {"endpoint": self.cfg.endpoint_name,
                "endpoint_state": ep_state,
                "paused": paused,
+               "shim": dict(self.stats),
                "models": {"chat": self.cfg.served_model_name, "embedding": self.cfg.embed_model_name or None},
                "api_key_required": bool(self.cfg.shim_api_key), "workers": [], "live_fresh": False,
+               **({"endpoint_config": ep_config} if ep_config else {}),
+               **({"inactivity_timeout": ep_config["inactivity_timeout"]} if "inactivity_timeout" in ep_config else {}),
                **self._activity_fields()}
         running = False
         workers = []
         try:
             workers = await self.client.get_endpoint_workers(await self.endpoint())
-            out["workers"] = [{"id": w.id, "status": w.status, "reqs_working": w.reqs_working} for w in workers]
+            out["workers"] = [self._serialize_worker(w) for w in workers]
             running = any(self._worker_ready(w) for w in workers)
         except Exception as e:
             out["workers_error"] = str(e)[:300]
