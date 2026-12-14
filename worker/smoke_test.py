@@ -37,12 +37,19 @@ import urllib.request
 import zlib
 
 BASE = os.environ.get("LLAMA_URL", "http://127.0.0.1:18000").rstrip("/")
-EXPECT_VISION = bool(os.environ.get("MMPROJ_PATH", "").strip())
+ENGINE = os.environ.get("ENGINE", "llama").strip().lower() or "llama"
+EXPECT_VISION = bool(
+    os.environ.get("MMPROJ_PATH", "").strip()
+    or os.environ.get("STRATA_VISION_PATH", "").strip()
+)
 STRICT_IMAGE = os.environ.get("SMOKE_IMAGE_STRICT", "0") == "1"
 TIMEOUT = float(os.environ.get("SMOKE_TIMEOUT", "180"))
 MODEL = os.environ.get("SERVED_MODEL_NAME", "model")
 EMBED_MODEL = os.environ.get("EMBED_SERVED_NAME", "").strip()
-THINKING = os.environ.get("LLAMA_REASONING_BUDGET", "0").strip() not in ("", "0")
+if ENGINE == "strata":
+    THINKING = os.environ.get("STRATA_REASONING_EFFORT", "").strip().lower() != "off"
+else:
+    THINKING = os.environ.get("LLAMA_REASONING_BUDGET", "0").strip() not in ("", "0")
 
 # Chat-template tokens that must never reach a client: <|...|>, <|turn>,
 # <turn|> (Gemma 4 / ChatML style) and Gemma's <start_of_turn>, <eos>, ...
@@ -124,6 +131,14 @@ def explain(resp, messages):
 
 
 def check_props():
+    if ENGINE == "strata":
+        status, models = call("/v1/models")
+        if status != 200:
+            log(f"FAIL: /v1/models returned {status}: {models.get('_error') or str(models)[:200]}")
+            return False
+        ids = [m.get("id") for m in (models.get("data") or []) if isinstance(m, dict)]
+        log(f"strata /v1/models ok (models={ids})")
+        return True
     status, props = call("/props")
     if status != 200:
         log(f"/props returned {status}; skipping modality check")

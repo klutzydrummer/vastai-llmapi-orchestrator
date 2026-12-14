@@ -76,12 +76,33 @@ def say(msg=""):
 
 
 # ── config ───────────────────────────────────────────────────────────────────
+def engine_of(cfg):
+    """Inference backend for this config: 'llama' (default) or 'strata'."""
+    explicit = str(cfg.get("engine") or "").strip().lower()
+    if explicit:
+        if explicit not in ("llama", "strata"):
+            raise CheckFailed(f"engine={explicit!r} must be 'llama' or 'strata'")
+        return explicit
+    return "strata" if "strata" in cfg and "llama" not in cfg else "llama"
+
+
+def engine_section(cfg):
+    return cfg[engine_of(cfg)]
+
+
 def load_config(path):
     with open(path, "rb") as f:
         cfg = tomllib.load(f)
-    for section in ("model", "llama", "endpoint", "workergroup", "template", "boot"):
+    for section in ("model", "endpoint", "workergroup", "template", "boot"):
         if section not in cfg:
             raise SystemExit(f"{path}: missing [{section}]")
+    if "llama" not in cfg and "strata" not in cfg:
+        raise SystemExit(f"{path}: missing [llama] or [strata]")
+    if "llama" in cfg and "strata" in cfg and not cfg.get("engine"):
+        raise SystemExit(f"{path}: both [llama] and [strata] are set; set engine = \"llama\" or \"strata\"")
+    eng = engine_of(cfg)
+    if eng not in cfg:
+        raise SystemExit(f"{path}: engine = {eng!r} but missing [{eng}]")
     return cfg
 
 
@@ -104,45 +125,94 @@ def boot_limit_s(cfg):
 
 def docker_options(cfg, pins):
     """The template's 'Docker options' string: port + env, all pinned."""
-    m, l, b = cfg["model"], cfg["llama"], cfg["boot"]
-    env = {
-        "ORCH_RAW_BASE": f"{GH_RAW}/{b['orch_repo']}",
-        "ORCH_REF": pins["orch_ref"],
-        "SERVED_MODEL_NAME": m["served_name"],
-        "MODEL_REPO": m["repo"],
-        "MODEL_FILE": m["file"],
-        "MODEL_REVISION": pins["model_revision"],
-        "MMPROJ_REPO": m.get("mmproj_repo", ""),
-        "MMPROJ_FILE": m.get("mmproj_file", ""),
-        "MMPROJ_REVISION": pins.get("mmproj_revision", ""),
-        "LLAMA_CTX": l["ctx"],
-        "LLAMA_CTX_MIN": l.get("ctx_min"),
-        "LLAMA_UBATCH": l.get("ubatch"),
-        "LLAMA_IMAGE_TOKENS": l.get("image_tokens"),
-        "LLAMA_PARALLEL": l["parallel"],
-        "LLAMA_CACHE_TYPE": l["cache_type"],
-        "LLAMA_REASONING_BUDGET": l.get("reasoning_budget", 0),
-        "LLAMA_EXTRA_ARGS": str(l.get("extra_args", "")).strip().replace(" ", ";"),
-        "MIN_VRAM_GB": l["min_vram_gb"],
-        "BOOT_DEADLINE": b["deadline_s"],
-        "DOWNLOAD_MIN_MBPS": b.get("download_min_mbps"),   # optional floor; unset = none
-        "DOWNLOAD_MAX_S": download_max_s(cfg),
-        "LOAD_TIMEOUT": b["load_timeout_s"],
-        "PYWORKER_REF": b["pyworker_ref"],
-        "VAST_SDK_VERSION": b["vast_sdk_version"],
-    }
-    e = cfg.get("embedding")
-    if e:
-        env.update({
-            "EMBED_SERVED_NAME": e["served_name"],
-            "EMBED_REPO": e["repo"],
-            "EMBED_FILE": e["file"],
-            "EMBED_REVISION": pins.get("embed_revision", ""),
-            "EMBED_CTX": e.get("ctx", 4096),
-            "EMBED_POOLING": e.get("pooling", "last"),
-            "EMBED_GPU": "1" if e.get("gpu", True) else "0",
-            "EMBED_CACHE_TYPE": e.get("cache_type", "f16"),
-        })
+    eng = engine_of(cfg)
+    m, b = cfg["model"], cfg["boot"]
+    if eng == "strata":
+        s = cfg["strata"]
+        tok_files = s.get("tokenizer_files") or []
+        if isinstance(tok_files, list):
+            tok_files = ",".join(str(x).strip() for x in tok_files if str(x).strip())
+        aliases = s.get("aliases", ["default"])
+        if isinstance(aliases, list):
+            aliases = ",".join(str(x).strip() for x in aliases if str(x).strip())
+        env = {
+            "ENGINE": "strata",
+            "ORCH_RAW_BASE": f"{GH_RAW}/{b['orch_repo']}",
+            "ORCH_REF": pins["orch_ref"],
+            "SERVED_MODEL_NAME": m["served_name"],
+            "MODEL_REPO": m["repo"],
+            "MODEL_FILE": m["file"],
+            "MODEL_REVISION": pins["model_revision"],
+            "STRATA_PLE_REPO": s.get("ple_repo", ""),
+            "STRATA_PLE_FILE": s["ple_file"],
+            "STRATA_PLE_REVISION": pins.get("ple_revision", ""),
+            "STRATA_MTP_REPO": s.get("mtp_repo", ""),
+            "STRATA_MTP_FILE": s.get("mtp_file", ""),
+            "STRATA_MTP_REVISION": pins.get("mtp_revision", ""),
+            "STRATA_SPEC": s.get("spec", 2) if s.get("mtp_file") else "",
+            "STRATA_VISION_REPO": s.get("vision_repo", ""),
+            "STRATA_VISION_FILE": s.get("vision_file", ""),
+            "STRATA_VISION_REVISION": pins.get("vision_revision", ""),
+            "STRATA_TOKENIZER_REPO": s.get("tokenizer_repo", ""),
+            "STRATA_TOKENIZER_FILES": tok_files,
+            "STRATA_TOKENIZER_REVISION": pins.get("tokenizer_revision", ""),
+            "STRATA_CTX": s.get("ctx", 65536),
+            "STRATA_PARALLEL": s.get("parallel", 2),
+            "STRATA_KV": s.get("kv", "int8"),
+            "STRATA_PLE_IO": s.get("ple_io", ""),
+            "STRATA_ROUTE_TAIL_SKIP": s.get("route_tail_skip", 0),
+            "STRATA_REASONING_EFFORT": s.get("reasoning_effort", ""),
+            "STRATA_ALIASES": aliases,
+            "STRATA_EXTRA_ARGS": str(s.get("extra_args", "")).strip().replace(" ", ";"),
+            "MIN_VRAM_GB": s["min_vram_gb"],
+            "STRATA_MIN_RAM_GB": s.get("min_ram_gb", 30),
+            "BOOT_DEADLINE": b["deadline_s"],
+            "DOWNLOAD_MIN_MBPS": b.get("download_min_mbps"),
+            "DOWNLOAD_MAX_S": download_max_s(cfg),
+            "LOAD_TIMEOUT": b["load_timeout_s"],
+            "PYWORKER_REF": b["pyworker_ref"],
+            "VAST_SDK_VERSION": b["vast_sdk_version"],
+        }
+    else:
+        l = cfg["llama"]
+        env = {
+            "ORCH_RAW_BASE": f"{GH_RAW}/{b['orch_repo']}",
+            "ORCH_REF": pins["orch_ref"],
+            "SERVED_MODEL_NAME": m["served_name"],
+            "MODEL_REPO": m["repo"],
+            "MODEL_FILE": m["file"],
+            "MODEL_REVISION": pins["model_revision"],
+            "MMPROJ_REPO": m.get("mmproj_repo", ""),
+            "MMPROJ_FILE": m.get("mmproj_file", ""),
+            "MMPROJ_REVISION": pins.get("mmproj_revision", ""),
+            "LLAMA_CTX": l["ctx"],
+            "LLAMA_CTX_MIN": l.get("ctx_min"),
+            "LLAMA_UBATCH": l.get("ubatch"),
+            "LLAMA_IMAGE_TOKENS": l.get("image_tokens"),
+            "LLAMA_PARALLEL": l["parallel"],
+            "LLAMA_CACHE_TYPE": l["cache_type"],
+            "LLAMA_REASONING_BUDGET": l.get("reasoning_budget", 0),
+            "LLAMA_EXTRA_ARGS": str(l.get("extra_args", "")).strip().replace(" ", ";"),
+            "MIN_VRAM_GB": l["min_vram_gb"],
+            "BOOT_DEADLINE": b["deadline_s"],
+            "DOWNLOAD_MIN_MBPS": b.get("download_min_mbps"),   # optional floor; unset = none
+            "DOWNLOAD_MAX_S": download_max_s(cfg),
+            "LOAD_TIMEOUT": b["load_timeout_s"],
+            "PYWORKER_REF": b["pyworker_ref"],
+            "VAST_SDK_VERSION": b["vast_sdk_version"],
+        }
+        e = cfg.get("embedding")
+        if e:
+            env.update({
+                "EMBED_SERVED_NAME": e["served_name"],
+                "EMBED_REPO": e["repo"],
+                "EMBED_FILE": e["file"],
+                "EMBED_REVISION": pins.get("embed_revision", ""),
+                "EMBED_CTX": e.get("ctx", 4096),
+                "EMBED_POOLING": e.get("pooling", "last"),
+                "EMBED_GPU": "1" if e.get("gpu", True) else "0",
+                "EMBED_CACHE_TYPE": e.get("cache_type", "f16"),
+            })
     parts = ["-p 3000:3000"]
     for k, v in env.items():
         if v == "" or v is None:
@@ -259,7 +329,7 @@ def hf_resolve(repo, revision):
     return r.json()["sha"]
 
 
-def hf_file_size(repo, sha, path):
+def hf_file_size(repo, sha, path, require_lfs=True):
     r = requests.post(f"{HF}/api/models/{urllib.parse.quote(repo, safe='/')}/paths-info/{sha}",
                       data={"paths": path}, headers=_hf_headers(), timeout=30)
     if r.status_code != 200:
@@ -267,9 +337,11 @@ def hf_file_size(repo, sha, path):
     for it in r.json():
         if it.get("path") == path:
             lfs = it.get("lfs") or {}
-            if not lfs.get("oid"):
-                raise CheckFailed(f"{repo}:{path} has no LFS sha256; the worker can't verify it")
-            return int(lfs.get("size", it.get("size")))
+            if lfs.get("oid"):
+                return int(lfs.get("size", it.get("size")))
+            if not require_lfs and it.get("size") is not None:
+                return int(it["size"])
+            raise CheckFailed(f"{repo}:{path} has no LFS sha256; the worker can't verify it")
     raise CheckFailed(f"{path} not found in {repo}@{sha[:12]} (check the exact filename)")
 
 
@@ -368,9 +440,9 @@ DRIVER_RESERVE_MIB = 720
 
 def smallest_gpu_mib(cfg):
     """Memory of the smallest card the search can rent: the next card size at
-    or above both search_params' gpu_ram floor and llama.min_vram_gb."""
+    or above both search_params' gpu_ram floor and min_vram_gb."""
     m = re.search(r"\bgpu_ram\s*(>=|>)\s*([0-9]*\.?[0-9]+)", cfg["workergroup"]["search_params"])
-    floor = max(float(m.group(2)) if m else 0.0, float(cfg["llama"]["min_vram_gb"]))
+    floor = max(float(m.group(2)) if m else 0.0, float(engine_section(cfg)["min_vram_gb"]))
     return next((g for g in CARD_GIB if g >= floor), floor) * 1024
 
 
@@ -431,7 +503,9 @@ def gpu_memory_plan(cfg, files, read_header=_hub_header):
 def check(cfg, v=None, facts=None):
     """Run every preflight check; return the pins to deploy with. facts, if
     given, receives weight_bytes (all model files together) when known."""
-    m, l, b = cfg["model"], cfg["llama"], cfg["boot"]
+    eng = engine_of(cfg)
+    eng_cfg = engine_section(cfg)
+    m, b = cfg["model"], cfg["boot"]
     problems, pins = [], {}
 
     def step(label, fn):
@@ -463,43 +537,111 @@ def check(cfg, v=None, facts=None):
         if sz:
             sizes.append(sz)
             files["chat"] = (m["repo"], pins["model_revision"], m["file"], sz)
-    if m.get("mmproj_file"):
-        mm_repo = m.get("mmproj_repo") or m["repo"]
-        pins["mmproj_revision"] = step(f"{mm_repo}@{m.get('mmproj_revision', 'main')}",
-                                       lambda: hf_resolve(mm_repo, m.get("mmproj_revision", "main")))
-        if pins["mmproj_revision"]:
-            sz = step(m["mmproj_file"], lambda: hf_file_size(mm_repo, pins["mmproj_revision"], m["mmproj_file"]))
-            if sz:
-                sizes.append(sz)
-                files["mmproj"] = (mm_repo, pins["mmproj_revision"], m["mmproj_file"], sz)
+
+    if eng == "strata":
+        s = cfg["strata"]
+        if cfg.get("embedding"):
+            step("strata embedding check",
+                 lambda: (_ for _ in ()).throw(CheckFailed(
+                     "[embedding] is not supported inside the Strata image (no llama-server); "
+                     "remove [embedding] or run embeddings locally/sidecar")))
+        if not s.get("ple_file"):
+            step("strata.ple_file", lambda: (_ for _ in ()).throw(CheckFailed("strata.ple_file is required")))
+        else:
+            ple_repo = s.get("ple_repo") or m["repo"]
+            ple_rev_in = s.get("ple_revision") or m["revision"]
+            if ple_repo == m["repo"] and ple_rev_in == m["revision"] and pins.get("model_revision"):
+                pins["ple_revision"] = pins["model_revision"]
+            else:
+                pins["ple_revision"] = step(f"{ple_repo}@{ple_rev_in}", lambda: hf_resolve(ple_repo, ple_rev_in))
+            if pins.get("ple_revision"):
+                sz = step(s["ple_file"], lambda: hf_file_size(ple_repo, pins["ple_revision"], s["ple_file"]))
+                if sz:
+                    sizes.append(sz)
+                    files["ple"] = (ple_repo, pins["ple_revision"], s["ple_file"], sz)
+        for role, f_key, r_key, rev_key, pin_key in (
+            ("mtp", "mtp_file", "mtp_repo", "mtp_revision", "mtp_revision"),
+            ("vision", "vision_file", "vision_repo", "vision_revision", "vision_revision"),
+        ):
+            if s.get(f_key):
+                repo = s.get(r_key) or m["repo"]
+                rev_in = s.get(rev_key) or m["revision"]
+                if repo == m["repo"] and rev_in == m["revision"] and pins.get("model_revision"):
+                    pins[pin_key] = pins["model_revision"]
+                else:
+                    pins[pin_key] = step(f"{repo}@{rev_in}", lambda: hf_resolve(repo, rev_in))
+                if pins.get(pin_key):
+                    sz = step(s[f_key], lambda: hf_file_size(repo, pins[pin_key], s[f_key]))
+                    if sz:
+                        sizes.append(sz)
+                        files[role] = (repo, pins[pin_key], s[f_key], sz)
+        tok_files = s.get("tokenizer_files") or []
+        if tok_files:
+            t_repo = s.get("tokenizer_repo") or m["repo"]
+            t_rev_in = s.get("tokenizer_revision") or m["revision"]
+            if t_repo == m["repo"] and t_rev_in == m["revision"] and pins.get("model_revision"):
+                pins["tokenizer_revision"] = pins["model_revision"]
+            else:
+                pins["tokenizer_revision"] = step(f"{t_repo}@{t_rev_in}", lambda: hf_resolve(t_repo, t_rev_in))
+            if pins.get("tokenizer_revision"):
+                for tf in tok_files:
+                    sz = step(tf, lambda tf=tf: hf_file_size(t_repo, pins["tokenizer_revision"], tf, require_lfs=False))
+                    if sz:
+                        sizes.append(sz)
     else:
-        say("  warn  no mmproj configured: image input will not work")
-    e = cfg.get("embedding")
-    if e:
-        pins["embed_revision"] = step(f"{e['repo']}@{e.get('revision', 'main')}",
-                                      lambda: hf_resolve(e["repo"], e.get("revision", "main")))
-        if pins["embed_revision"]:
-            sz = step(e["file"], lambda: hf_file_size(e["repo"], pins["embed_revision"], e["file"]))
-            if sz:
-                sizes.append(sz)
-                files["embed"] = (e["repo"], pins["embed_revision"], e["file"], sz)
+        if m.get("mmproj_file"):
+            mm_repo = m.get("mmproj_repo") or m["repo"]
+            pins["mmproj_revision"] = step(f"{mm_repo}@{m.get('mmproj_revision', 'main')}",
+                                           lambda: hf_resolve(mm_repo, m.get("mmproj_revision", "main")))
+            if pins["mmproj_revision"]:
+                sz = step(m["mmproj_file"], lambda: hf_file_size(mm_repo, pins["mmproj_revision"], m["mmproj_file"]))
+                if sz:
+                    sizes.append(sz)
+                    files["mmproj"] = (mm_repo, pins["mmproj_revision"], m["mmproj_file"], sz)
+        else:
+            say("  warn  no mmproj configured: image input will not work")
+        e = cfg.get("embedding")
+        if e:
+            pins["embed_revision"] = step(f"{e['repo']}@{e.get('revision', 'main')}",
+                                          lambda: hf_resolve(e["repo"], e.get("revision", "main")))
+            if pins["embed_revision"]:
+                sz = step(e["file"], lambda: hf_file_size(e["repo"], pins["embed_revision"], e["file"]))
+                if sz:
+                    sizes.append(sz)
+                    files["embed"] = (e["repo"], pins["embed_revision"], e["file"], sz)
 
     weights_gb = sum(sizes) / 1024**3
-    weight_bytes = sum(sizes) if len(sizes) == len(files) and "chat" in files else None
+    weight_bytes = sum(sizes) if sizes and "chat" in files else None
     if facts is not None and weight_bytes:
         facts["weight_bytes"] = weight_bytes
     if sizes:
-        need_disk = weights_gb + 12   # image layers, pyworker venv, logs, headroom
+        headroom = 14 if eng == "strata" else 12   # image layers, pyworker venv, logs, headroom
+        need_disk = weights_gb + headroom
         say(f"  info  weights {weights_gb:.1f} GiB; disk {cfg['template']['disk_gb']} GB (need ~{need_disk:.0f})")
         if cfg["template"]["disk_gb"] < need_disk:
             problems.append(f"template.disk_gb={cfg['template']['disk_gb']} is too small; use >= {need_disk:.0f}")
             say("  FAIL  disk too small")
 
     say("GPU memory")
-    if "chat" in files and ("mmproj" in files or not m.get("mmproj_file")) and ("embed" in files or not e):
-        step("models, context caches and buffers fit", lambda: gpu_memory_plan(cfg, files) and None)
+    if eng == "strata":
+        s = cfg["strata"]
+        total = smallest_gpu_mib(cfg)
+        min_ram = int(s.get("min_ram_gb", 30))
+        sp = cfg["workergroup"]["search_params"]
+        ram_m = re.search(r"\bcpu_ram\s*(>=|>)\s*([0-9]*\.?[0-9]+)", sp)
+        say(f"  info  strata engine: smallest GPU {total:.0f} MiB, min_vram_gb={s['min_vram_gb']}, "
+            f"PLE offloaded to host RAM (min_ram_gb={min_ram})")
+        if not ram_m or float(ram_m.group(2)) < min_ram:
+            say(f"  warn  workergroup.search_params has no cpu_ram>={min_ram}; add cpu_ram>={min_ram} "
+                "so the offloaded PLE table stays in RAM")
+        if not re.search(r"\bcpu_arch\s*=\s*amd64\b", sp):
+            say("  warn  workergroup.search_params has no cpu_arch=amd64; ARM64 GB10 hosts can match")
     else:
-        say("  skip  a model file could not be checked (see above)")
+        e = cfg.get("embedding")
+        if "chat" in files and ("mmproj" in files or not m.get("mmproj_file")) and ("embed" in files or not e):
+            step("models, context caches and buffers fit", lambda: gpu_memory_plan(cfg, files) and None)
+        else:
+            say("  skip  a model file could not be checked (see above)")
 
     say("worker code and image")
     pins["orch_ref"] = step(f"github {b['orch_repo']}@{b['orch_ref']}", lambda: gh_resolve(b["orch_repo"], b["orch_ref"]))
@@ -518,16 +660,16 @@ def check(cfg, v=None, facts=None):
             if not gh_raw_exists("vast-ai/pyworker", b["pyworker_ref"], f):
                 raise CheckFailed(f"{f} missing at that ref")
     step(f"vast-ai/pyworker@{b['pyworker_ref'][:12]}", _pyworker)
-    ok = image_exists(l["image"])
+    ok = image_exists(eng_cfg["image"])
     if ok is False:
-        alt = nearest_older_image(l["image"])
+        alt = nearest_older_image(eng_cfg["image"]) if eng == "llama" else None
         hint = f"; newest older build with an image: {alt}" if alt else ""
-        say(f"  FAIL  image {l['image']} not found{hint}")
-        problems.append(f"image {l['image']} not found{hint}")
+        say(f"  FAIL  image {eng_cfg['image']} not found{hint}")
+        problems.append(f"image {eng_cfg['image']} not found{hint}")
     elif ok is None:
-        say(f"  warn  could not verify image {l['image']}")
+        say(f"  warn  could not verify image {eng_cfg['image']}")
     else:
-        say(f"  ok    image {l['image']}")
+        say(f"  ok    image {eng_cfg['image']}")
 
     say("container settings")
     def _opts():
@@ -1079,7 +1221,7 @@ def _apply(v, cfg, pins, opts):
                        "from state.json")
 
     tpl = v.create_template(
-        name=t["name"], image=cfg["llama"]["image"], env=opts, onstart_cmd=onstart_script(),
+        name=t["name"], image=engine_section(cfg)["image"], env=opts, onstart_cmd=onstart_script(),
         ssh=True, direct=True, disk_space=float(t["disk_gb"]),
         search_params=w["search_params"], desc="vastai-llmapi-orchestrator worker", public=False)
     tpl_obj = tpl.get("template") if isinstance(tpl, dict) else None
@@ -1641,7 +1783,7 @@ def cmd_rent_test(cfg, args):
             st = load_state()
             before = {i.get("id") for i in _rows(v.show_instances(), "show_instances")}
             try:
-                res = v.create_instance(o["id"], image=cfg["llama"]["image"], disk=float(t["disk_gb"]), env=opts,
+                res = v.create_instance(o["id"], image=engine_section(cfg)["image"], disk=float(t["disk_gb"]), env=opts,
                                         onstart_cmd=onstart_script(), label=label, ssh=True, direct=True,
                                         cancel_unavail=True)
             except requests.RequestException as e:

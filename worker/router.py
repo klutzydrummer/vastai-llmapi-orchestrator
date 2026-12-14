@@ -82,15 +82,8 @@ def _server_info(target):
 
 def info():
     """What a client (SillyTavern) needs to know about this worker, from the
-    llama-servers themselves and boot.sh's memory plan."""
-    out = {"chat": _server_info(CHAT)}
-    if out["chat"]["slots"] and out["chat"]["ctx_per_slot"]:
-        out["chat"]["ctx_total"] = out["chat"]["slots"] * out["chat"]["ctx_per_slot"]
-    slots = get_json(CHAT, "/slots")
-    if isinstance(slots, list):
-        out["chat"]["busy_slots"] = sum(1 for s in slots if s.get("is_processing"))
-    if EMBED:
-        out["embedding"] = _server_info(EMBED)
+    inference server(s) themselves and boot.sh's memory plan."""
+    out = {"engine": os.environ.get("ENGINE", "llama"), "chat": _server_info(CHAT)}
     for stage in ("chat", "local"):
         try:
             with open(os.path.join(ORCH_DIR, f"plan-{stage}.json")) as f:
@@ -98,6 +91,22 @@ def info():
             break
         except (OSError, ValueError):
             continue
+    plan_chat = (out.get("memory_plan") or {}).get("chat") or {}
+    if out["chat"]["slots"] is None and plan_chat.get("slots"):
+        out["chat"]["slots"] = plan_chat["slots"]
+    if out["chat"]["ctx_per_slot"] is None and plan_chat.get("ctx_per_slot"):
+        out["chat"]["ctx_per_slot"] = plan_chat["ctx_per_slot"]
+    if out["chat"]["model_path"] is None and plan_chat.get("model_path"):
+        out["chat"]["model_path"] = plan_chat["model_path"]
+    if not out["chat"]["vision"] and plan_chat.get("vision"):
+        out["chat"]["vision"] = True
+    if out["chat"]["slots"] and out["chat"]["ctx_per_slot"]:
+        out["chat"]["ctx_total"] = out["chat"]["slots"] * out["chat"]["ctx_per_slot"]
+    slots = get_json(CHAT, "/slots")
+    if isinstance(slots, list):
+        out["chat"]["busy_slots"] = sum(1 for s in slots if s.get("is_processing"))
+    if EMBED:
+        out["embedding"] = _server_info(EMBED)
     try:
         r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total",
                             "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)

@@ -21,7 +21,23 @@ STATE_FILE="$ORCH_DIR/state"
 READY_MARK="ORCH_READY"
 FATAL_MARK="ORCH_FATAL"
 
+ENGINE="${ENGINE:-llama}"
 LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-/app/llama-server}"
+STRATA_PYTHON="${STRATA_PYTHON:-/opt/strata/terminal/python/bin/python3}"
+STRATA_TERMINAL_DIR="${STRATA_TERMINAL_DIR:-/opt/strata/terminal}"
+STRATA_COMPONENTS_DIR="${STRATA_COMPONENTS_DIR:-/opt/strata/components}"
+STRATA_ENGINE_BIN="${STRATA_ENGINE_BIN:-}"
+STRATA_SERVER_CMD="${STRATA_SERVER_CMD:-}"
+STRATA_CTX="${STRATA_CTX:-65536}"
+STRATA_PARALLEL="${STRATA_PARALLEL:-2}"
+STRATA_KV="${STRATA_KV:-int8}"
+STRATA_SPEC="${STRATA_SPEC:-2}"
+STRATA_PLE_IO="${STRATA_PLE_IO:-}"
+STRATA_ROUTE_TAIL_SKIP="${STRATA_ROUTE_TAIL_SKIP:-0}"
+STRATA_REASONING_EFFORT="${STRATA_REASONING_EFFORT:-}"
+STRATA_ALIASES="${STRATA_ALIASES:-default}"
+STRATA_EXTRA_ARGS="${STRATA_EXTRA_ARGS:-}"
+STRATA_MIN_RAM_GB="${STRATA_MIN_RAM_GB:-30}"
 LLAMA_HOST="127.0.0.1"
 LLAMA_PORT="18000"   # pyworker's workers/openai/core.py hardcodes this port
 # worker/router.py takes LLAMA_PORT, in front of the chat llama-server on
@@ -200,8 +216,12 @@ fi
         log "$FATAL_MARK: $why (still at: $(cat "$ORCH_DIR/phase" 2>/dev/null))"
         schedule_fatal_cleanup
         # pkill exits 1 when nothing matched; anything higher means it couldn't run.
-        pkill -f "$LLAMA_SERVER_BIN" 2>>"$MODEL_LOG"; rc=$?
-        [ "$rc" -le 1 ] || log "warn: pkill failed (exit $rc); llama-server may still be running"
+        if [ "$ENGINE" = "strata" ]; then
+            pkill -f "strata-q4-lite" 2>>"$MODEL_LOG"; rc=$?
+        else
+            pkill -f "$LLAMA_SERVER_BIN" 2>>"$MODEL_LOG"; rc=$?
+        fi
+        [ "$rc" -le 1 ] || log "warn: pkill failed (exit $rc); inference server may still be running"
         break
     done
 ) &
@@ -313,7 +333,23 @@ fi
 
 # ── GPU and driver sanity, before paying for a download ───────────────────────
 phase "checking GPU and driver"
-[ -x "$LLAMA_SERVER_BIN" ] || fatal "llama-server not found at $LLAMA_SERVER_BIN (wrong image?)"
+if [ "$ENGINE" = "strata" ]; then
+    if [ -z "$STRATA_ENGINE_BIN" ]; then
+        STRATA_ENGINE_BIN=$(find "$STRATA_COMPONENTS_DIR" -maxdepth 4 -type f -name 'strata-q4-lite' -perm -111 2>/dev/null | head -n 1 || true)
+        [ -n "$STRATA_ENGINE_BIN" ] || STRATA_ENGINE_BIN=$(command -v strata-q4-lite 2>/dev/null || true)
+    fi
+    [ -n "$STRATA_ENGINE_BIN" ] && [ -x "$STRATA_ENGINE_BIN" ] \
+        || fatal "strata-q4-lite not found under $STRATA_COMPONENTS_DIR or PATH (wrong image?)"
+    log "strata engine: $STRATA_ENGINE_BIN"
+    if [ -r /proc/meminfo ]; then
+        ram_mb=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+        log "Host RAM: ${ram_mb} MiB (need >= ${STRATA_MIN_RAM_GB} GB for offloaded PLE/engram)"
+        [ "${ram_mb:-0}" -ge $((STRATA_MIN_RAM_GB * 1000)) ] \
+            || fatal "only ${ram_mb:-0} MiB host RAM, need >= ${STRATA_MIN_RAM_GB} GB"
+    fi
+else
+    [ -x "$LLAMA_SERVER_BIN" ] || fatal "llama-server not found at $LLAMA_SERVER_BIN (wrong image?)"
+fi
 if command -v nvidia-smi >/dev/null 2>&1; then
     vram_mb=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null \
               | awk '{s+=$1} END {print s+0}')
@@ -321,21 +357,23 @@ if command -v nvidia-smi >/dev/null 2>&1; then
     [ "${vram_mb:-0}" -ge $((MIN_VRAM_GB * 1000)) ] \
         || fatal "only ${vram_mb:-0} MiB VRAM, need >= ${MIN_VRAM_GB} GB"
     cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1)
-    if awk -v c="$cc" 'BEGIN { exit !(c ~ /^[0-9]+\.[0-9]+$/ && c + 0 < 8.6) }'; then
+    if [ "$ENGINE" != "strata" ] && awk -v c="$cc" 'BEGIN { exit !(c ~ /^[0-9]+\.[0-9]+$/ && c + 0 < 8.6) }'; then
         log "note: compute capability $cc likely has no prebuilt kernels in this llama.cpp image;" \
             "the first load compiles them, which can take many minutes"
     fi
 else
     fatal "nvidia-smi not available — no GPU visible in this container"
 fi
-devices=$(with_timeout "$LIST_DEVICES_TIMEOUT" "$LLAMA_SERVER_BIN" --list-devices 2>&1); rc=$?
-[ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] \
-    || fatal "llama-server --list-devices did not finish in ${LIST_DEVICES_TIMEOUT}s (GPU or driver hung?)"
-if ! grep -qi "cuda" <<<"$devices"; then
-    log "llama-server --list-devices said: $(head -c 600 <<<"$devices")"
-    fatal "llama-server cannot see a CUDA device (driver too old for this image?)"
+if [ "$ENGINE" != "strata" ]; then
+    devices=$(with_timeout "$LIST_DEVICES_TIMEOUT" "$LLAMA_SERVER_BIN" --list-devices 2>&1); rc=$?
+    [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] \
+        || fatal "llama-server --list-devices did not finish in ${LIST_DEVICES_TIMEOUT}s (GPU or driver hung?)"
+    if ! grep -qi "cuda" <<<"$devices"; then
+        log "llama-server --list-devices said: $(head -c 600 <<<"$devices")"
+        fatal "llama-server cannot see a CUDA device (driver too old for this image?)"
+    fi
+    log "llama.cpp sees: $(grep -i cuda <<<"$devices" | head -3 | paste -sd ';')"
 fi
-log "llama.cpp sees: $(grep -i cuda <<<"$devices" | head -3 | paste -sd ';')"
 
 # ── will it fit? ──────────────────────────────────────────────────────────────
 # worker/vram.py reads the model headers (from the Hub, a few MB each, before
@@ -353,13 +391,15 @@ vram_plan(){
         | while IFS= read -r line; do echo "$line" | tee -a "$MODEL_LOG"; console "$line"; done
     return "${PIPESTATUS[0]}"
 }
-phase "checking that the models fit in GPU memory"
-vram_plan pre; rc=$?
-case "$rc" in
-    0) ;;
-    7) fatal "models don't fit in this GPU's free memory (see the [vram] lines above)" ;;
-    *) log "warn: couldn't size GPU memory from the Hub headers (exit $rc); checking the downloaded files instead" ;;
-esac
+if [ "$ENGINE" != "strata" ]; then
+    phase "checking that the models fit in GPU memory"
+    vram_plan pre; rc=$?
+    case "$rc" in
+        0) ;;
+        7) fatal "models don't fit in this GPU's free memory (see the [vram] lines above)" ;;
+        *) log "warn: couldn't size GPU memory from the Hub headers (exit $rc); checking the downloaded files instead" ;;
+    esac
+fi
 
 # ── weights ───────────────────────────────────────────────────────────────────
 export PATHS_ENV="$ORCH_DIR/paths.env"
@@ -372,20 +412,24 @@ rc=${PIPESTATUS[0]}
 # shellcheck disable=SC1090
 . "$PATHS_ENV"
 [ -s "${MODEL_PATH:-}" ] || fatal "fetch reported success but MODEL_PATH is missing"
-export MODEL_PATH MMPROJ_PATH="${MMPROJ_PATH:-}" EMBED_PATH="${EMBED_PATH:-}"
+export MODEL_PATH MMPROJ_PATH="${MMPROJ_PATH:-}" EMBED_PATH="${EMBED_PATH:-}" \
+    STRATA_PLE_PATH="${STRATA_PLE_PATH:-}" STRATA_MTP_PATH="${STRATA_MTP_PATH:-}" \
+    STRATA_VISION_PATH="${STRATA_VISION_PATH:-}" STRATA_TOKENIZER_DIR="${STRATA_TOKENIZER_DIR:-}"
 
-# ── llama-server ──────────────────────────────────────────────────────────────
-help=$(with_timeout 120 "$LLAMA_SERVER_BIN" --help 2>&1)
-has(){ grep -q -- "$1" <<<"$help"; }
+# ── inference server setup ────────────────────────────────────────────────────
+if [ "$ENGINE" != "strata" ]; then
+    help=$(with_timeout 120 "$LLAMA_SERVER_BIN" --help 2>&1)
+    has(){ grep -q -- "$1" <<<"$help"; }
 
-# Sizes from the downloaded files (sha-verified, so an unreadable header is a
-# real problem, not a network one).
-phase "checking that the models fit in GPU memory"
-vram_plan local; rc=$?
-[ "$rc" -ne 7 ] || fatal "models don't fit in this GPU's free memory (see the [vram] lines above)"
-[ "$rc" -eq 0 ] || fatal "couldn't size GPU memory from the model files (vram.py exit $rc, see above)"
-# shellcheck disable=SC1090
-. "$PLAN_ENV"
+    # Sizes from the downloaded files (sha-verified, so an unreadable header is a
+    # real problem, not a network one).
+    phase "checking that the models fit in GPU memory"
+    vram_plan local; rc=$?
+    [ "$rc" -ne 7 ] || fatal "models don't fit in this GPU's free memory (see the [vram] lines above)"
+    [ "$rc" -eq 0 ] || fatal "couldn't size GPU memory from the model files (vram.py exit $rc, see above)"
+    # shellcheck disable=SC1090
+    . "$PLAN_ENV"
+fi
 
 # serve_log NAME: one llama-server's output, line by line, to its own log
 # ($ORCH_DIR/NAME.log), MODEL_LOG and the container console, prefixed with
@@ -469,59 +513,149 @@ if [ -n "${EMBED_PATH:-}" ]; then
 fi
 
 chat_port="$CHAT_PORT"
-# -ngl 999 keeps every layer on the GPU (and turns llama.cpp's own --fit off):
-# the plan above already chose settings that fit.
-args=(-m "$MODEL_PATH" --host "$LLAMA_HOST" --port "$chat_port"
-      -a "$SERVED_MODEL_NAME" -c "${PLAN_CTX:-$LLAMA_CTX}" -np "$LLAMA_PARALLEL" -ngl 999
-      -b "${PLAN_BATCH:-2048}" -ub "${PLAN_UBATCH:-512}"
-      -ctk "$LLAMA_CACHE_TYPE" -ctv "$LLAMA_CACHE_TYPE")
-[ -n "$MMPROJ_PATH" ] && args+=(--mmproj "$MMPROJ_PATH")
-has "--kv-unified"       && args+=(--kv-unified)
-has "--flash-attn"       && args+=(-fa on)
-has "--jinja"            && args+=(--jinja)
-has "--reasoning-budget" && args+=(--reasoning-budget "${LLAMA_REASONING_BUDGET:-0}")
-# A budget of 0 alone leaves thinking on in templates that open every prompt
-# with a think turn (WaifuGemma4: the reply is often just '<|thought|>',
-# rental 54351312), so turn it off in the template too. Newer llama.cpp has
-# --reasoning off for this and deprecates the template kwarg.
-if [ "${LLAMA_REASONING_BUDGET:-0}" = 0 ]; then
-    if has "--reasoning \[on"; then args+=(--reasoning off)
-    elif has "--chat-template-kwargs"; then args+=(--chat-template-kwargs '{"enable_thinking":false}')
-    fi
-fi
-has "--no-webui"         && args+=(--no-webui)
-# LLAMA_EXTRA_ARGS: whitespace- or ';'-separated, since Vast env values can't
-# always carry spaces.
-if [ -n "$LLAMA_EXTRA_ARGS" ]; then
-    read -r -a extra <<<"${LLAMA_EXTRA_ARGS//;/ }"
-    args+=("${extra[@]}")
-fi
+if [ "$ENGINE" = "strata" ]; then
+    [ -s "${STRATA_PLE_PATH:-}" ] || fatal "ENGINE=strata requires STRATA_PLE_PATH (set STRATA_PLE_FILE)"
+    runconfig="$ORCH_DIR/strata-runconfig.json"
+    ready_file="$ORCH_DIR/strata.ready"
+    rm -f "$ready_file"
+    python3 - "$runconfig" "$ORCH_DIR/plan-chat.json" <<'PY'
+import json, os, sys
 
-log "launching llama-server: ${args[*]}"
-used0=$(gpu_used)
-"$LLAMA_SERVER_BIN" "${args[@]}" > >(serve_log chat) 2>&1 &
-LLAMA_PID=$!
-wait_healthy "http://$LLAMA_HOST:$chat_port/health" "llama-server" "$LLAMA_PID" chat
+cfg_path, plan_path = sys.argv[1], sys.argv[2]
+exe = os.environ["STRATA_ENGINE_BIN"]
+args = [
+    "--model", os.environ["MODEL_PATH"],
+    "--ple-gguf", os.environ["STRATA_PLE_PATH"],
+    "--kv", os.environ.get("STRATA_KV", "int8"),
+    "--max-ctx", str(os.environ.get("STRATA_CTX", "65536")),
+    "--parallel", str(os.environ.get("STRATA_PARALLEL", "2")),
+]
+if os.environ.get("STRATA_MTP_PATH"):
+    args += ["--mtp", os.environ["STRATA_MTP_PATH"]]
+    if os.environ.get("STRATA_SPEC"):
+        args += ["--spec", str(os.environ["STRATA_SPEC"])]
+if os.environ.get("STRATA_VISION_PATH"):
+    args += ["--vision", os.environ["STRATA_VISION_PATH"]]
+if os.environ.get("STRATA_PLE_IO"):
+    args += ["--ple-io", os.environ["STRATA_PLE_IO"]]
+extra = os.environ.get("STRATA_EXTRA_ARGS", "").strip()
+if extra:
+    args += [tok for tok in extra.replace(";", " ").split() if tok]
+
+served = os.environ.get("SERVED_MODEL_NAME", "model")
+aliases = [a.strip() for a in os.environ.get("STRATA_ALIASES", "default").replace(";", ",").split(",")
+           if a.strip() and a.strip() != served]
+cfg = {
+    "exe": exe,
+    "arch": "qwen4",
+    "backend": "cuda",
+    "lib_dirs": [os.path.dirname(os.path.abspath(exe))],
+    "args": args,
+    "model_name": served,
+    "aliases": aliases,
+    "host": os.environ.get("LLAMA_HOST", "127.0.0.1"),
+    "env": {
+        "STRATA_ROUTE_TAIL_SKIP": str(os.environ.get("STRATA_ROUTE_TAIL_SKIP", "0")),
+    },
+}
+if os.environ.get("STRATA_TOKENIZER_DIR"):
+    cfg["tokenizer"] = os.environ["STRATA_TOKENIZER_DIR"]
+if os.environ.get("STRATA_REASONING_EFFORT"):
+    cfg["reasoning_effort"] = os.environ["STRATA_REASONING_EFFORT"]
+
+with open(cfg_path, "w") as f:
+    json.dump(cfg, f, indent=2)
+
+plan = {
+    "engine": "strata",
+    "fits": True,
+    "chat": {
+        "model_path": os.environ["MODEL_PATH"],
+        "ple_path": os.environ["STRATA_PLE_PATH"],
+        "mtp_path": os.environ.get("STRATA_MTP_PATH") or None,
+        "vision": bool(os.environ.get("STRATA_VISION_PATH")),
+        "slots": int(os.environ.get("STRATA_PARALLEL", "2")),
+        "ctx_per_slot": int(os.environ.get("STRATA_CTX", "65536")),
+        "kv": os.environ.get("STRATA_KV", "int8"),
+        "route_tail_skip": int(os.environ.get("STRATA_ROUTE_TAIL_SKIP", "0")),
+    },
+}
+with open(plan_path, "w") as f:
+    json.dump(plan, f, indent=2)
+PY
+    used0=$(gpu_used)
+    if [ -n "$STRATA_SERVER_CMD" ]; then
+        read -r -a srv_cmd <<<"$STRATA_SERVER_CMD"
+        log "launching strata server (override): ${srv_cmd[*]} --config $runconfig --host $LLAMA_HOST --port $chat_port --no-api-key --ready-file $ready_file"
+        "${srv_cmd[@]}" --config "$runconfig" --host "$LLAMA_HOST" --port "$chat_port" --no-api-key --ready-file "$ready_file" > >(serve_log chat) 2>&1 &
+    else
+        [ -x "$STRATA_PYTHON" ] || fatal "strata bundled python not found at $STRATA_PYTHON (wrong image?)"
+        log "launching strata server: $STRATA_PYTHON -m serve.server --config $runconfig --host $LLAMA_HOST --port $chat_port --no-api-key"
+        PYTHONPATH="$STRATA_TERMINAL_DIR${PYTHONPATH:+:$PYTHONPATH}" "$STRATA_PYTHON" -m serve.server \
+            --config "$runconfig" --host "$LLAMA_HOST" --port "$chat_port" --no-api-key --ready-file "$ready_file" > >(serve_log chat) 2>&1 &
+    fi
+    LLAMA_PID=$!
+    wait_healthy "http://$LLAMA_HOST:$chat_port/health" "strata server" "$LLAMA_PID" chat
+else
+    # -ngl 999 keeps every layer on the GPU (and turns llama.cpp's own --fit off):
+    # the plan above already chose settings that fit.
+    args=(-m "$MODEL_PATH" --host "$LLAMA_HOST" --port "$chat_port"
+          -a "$SERVED_MODEL_NAME" -c "${PLAN_CTX:-$LLAMA_CTX}" -np "$LLAMA_PARALLEL" -ngl 999
+          -b "${PLAN_BATCH:-2048}" -ub "${PLAN_UBATCH:-512}"
+          -ctk "$LLAMA_CACHE_TYPE" -ctv "$LLAMA_CACHE_TYPE")
+    [ -n "$MMPROJ_PATH" ] && args+=(--mmproj "$MMPROJ_PATH")
+    has "--kv-unified"       && args+=(--kv-unified)
+    has "--flash-attn"       && args+=(-fa on)
+    has "--jinja"            && args+=(--jinja)
+    has "--reasoning-budget" && args+=(--reasoning-budget "${LLAMA_REASONING_BUDGET:-0}")
+    # A budget of 0 alone leaves thinking on in templates that open every prompt
+    # with a think turn (WaifuGemma4: the reply is often just '<|thought|>',
+    # rental 54351312), so turn it off in the template too. Newer llama.cpp has
+    # --reasoning off for this and deprecates the template kwarg.
+    if [ "${LLAMA_REASONING_BUDGET:-0}" = 0 ]; then
+        if has "--reasoning \[on"; then args+=(--reasoning off)
+        elif has "--chat-template-kwargs"; then args+=(--chat-template-kwargs '{"enable_thinking":false}')
+        fi
+    fi
+    has "--no-webui"         && args+=(--no-webui)
+    # LLAMA_EXTRA_ARGS: whitespace- or ';'-separated, since Vast env values can't
+    # always carry spaces.
+    if [ -n "$LLAMA_EXTRA_ARGS" ]; then
+        read -r -a extra <<<"${LLAMA_EXTRA_ARGS//;/ }"
+        args+=("${extra[@]}")
+    fi
+
+    log "launching llama-server: ${args[*]}"
+    used0=$(gpu_used)
+    "$LLAMA_SERVER_BIN" "${args[@]}" > >(serve_log chat) 2>&1 &
+    LLAMA_PID=$!
+    wait_healthy "http://$LLAMA_HOST:$chat_port/health" "llama-server" "$LLAMA_PID" chat
+fi
 
 embed_url=""
 [ -n "${EMBED_PATH:-}" ] && embed_url="http://$LLAMA_HOST:$EMBED_PORT"
-ROUTER_PORT="$LLAMA_PORT" CHAT_URL="http://$LLAMA_HOST:$CHAT_PORT" EMBED_URL="$embed_url" ORCH_DIR="$ORCH_DIR" \
+ENGINE="$ENGINE" ROUTER_PORT="$LLAMA_PORT" CHAT_URL="http://$LLAMA_HOST:$CHAT_PORT" EMBED_URL="$embed_url" ORCH_DIR="$ORCH_DIR" \
     python3 "$ORCH_DIR/router.py" > >(serve_log router) 2>&1 &
 ROUTER_PID=$!
 wait_healthy "http://$LLAMA_HOST:$LLAMA_PORT/health" "router" "$ROUTER_PID" router
 
-# What llama.cpp actually allocated, next to the plan, so every boot shows
-# how close the estimate was.
-for n in embed chat; do
-    [ -s "$ORCH_DIR/$n.log" ] || continue
-    grep -E 'KV buffer size|compute buffer size|model buffer size|CLIP.*buffer size' "$ORCH_DIR/$n.log" 2>/dev/null \
-        | sed -E 's/^[[:space:]]+//' | head -n 12 | while IFS= read -r line; do log "[$n] $line"; done
-done
-log "VRAM after chat: $(gpu_used) MiB used (was $used0 MiB before it started; estimated ${PLAN_CHAT_EST_MIB:-?} MiB, plus a ${PLAN_MARGIN_MIB:-?} MiB margin kept free)"
+if [ "$ENGINE" = "strata" ]; then
+    log "VRAM after strata chat: $(gpu_used) MiB used (was $used0 MiB before it started)"
+else
+    # What llama.cpp actually allocated, next to the plan, so every boot shows
+    # how close the estimate was.
+    for n in embed chat; do
+        [ -s "$ORCH_DIR/$n.log" ] || continue
+        grep -E 'KV buffer size|compute buffer size|model buffer size|CLIP.*buffer size' "$ORCH_DIR/$n.log" 2>/dev/null \
+            | sed -E 's/^[[:space:]]+//' | head -n 12 | while IFS= read -r line; do log "[$n] $line"; done
+    done
+    log "VRAM after chat: $(gpu_used) MiB used (was $used0 MiB before it started; estimated ${PLAN_CHAT_EST_MIB:-?} MiB, plus a ${PLAN_MARGIN_MIB:-?} MiB margin kept free)"
+fi
 
 # ── prove it works ────────────────────────────────────────────────────────────
 phase "smoke test"
-LLAMA_URL="http://$LLAMA_HOST:$LLAMA_PORT" SERVED_MODEL_NAME="$SERVED_MODEL_NAME" LLAMA_REASONING_BUDGET="${LLAMA_REASONING_BUDGET:-0}" \
+ENGINE="$ENGINE" LLAMA_URL="http://$LLAMA_HOST:$LLAMA_PORT" SERVED_MODEL_NAME="$SERVED_MODEL_NAME" \
+    LLAMA_REASONING_BUDGET="${LLAMA_REASONING_BUDGET:-0}" STRATA_REASONING_EFFORT="$STRATA_REASONING_EFFORT" \
     EMBED_SERVED_NAME="$([ -n "${EMBED_PATH:-}" ] && echo "${EMBED_SERVED_NAME:-embedding}")" \
     python3 "$ORCH_DIR/smoke_test.py" 2>&1 | while IFS= read -r line; do echo "$line" | tee -a "$MODEL_LOG"; console "$line"; done
 [ "${PIPESTATUS[0]}" -eq 0 ] || fatal "smoke test failed"
@@ -538,10 +672,10 @@ rc=$?
 for p in $LLAMA_PID $EMBED_PID $ROUTER_PID; do
     kill -0 "$p" 2>/dev/null && continue
     case "$p" in
-        "$LLAMA_PID") what="llama-server" ;;
+        "$LLAMA_PID") what="$([ "$ENGINE" = "strata" ] && echo "strata server" || echo "llama-server")" ;;
         "$EMBED_PID") what="embedding llama-server" ;;
         *) what="router" ;;
     esac
     break
 done
-fatal "${what:-llama-server} exited with code $rc"
+fatal "${what:-inference server} exited with code $rc"

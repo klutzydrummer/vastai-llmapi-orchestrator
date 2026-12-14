@@ -1,0 +1,99 @@
+# Qwen4-35B-A3B-Unbound (v1.4) via Strata on Vast.ai Serverless.
+#
+# Default tier: Balanced (22.64 GB, ~4.85 bpw, 96.8% next-token agreement)
+# + Q4 PLE / engram table (11.52 GB, offloaded to host RAM/NVMe -> 0 VRAM)
+# + 1207 MTP drafter (0.38 GB) = ~34.5 GB total download.
+# Runs on any verified x86_64 24 GB+ NVIDIA GPU (Ampere, Ada, Blackwell).
+#
+# Future enhancement paths:
+#   1. Q8_0 PLE table (higher recall/prose richness, +10.2 GB):
+#        strata.ple_file = "Qwen4-35B-A3B-PLE-Q8_0.gguf"
+#        strata.min_ram_gb = 48
+#        workergroup.search_params: raise cpu_ram>=48
+#        template.disk_gb = 80
+#   2. Strata Ultra tier (~6.21 bpw, 97.6% match, 28.08 GB pack, 32 GB+ GPUs):
+#        model.file = "Qwen4-35B-A3B-Unbound-Ultra.strata"
+#        strata.min_vram_gb = 30
+#        workergroup.gpu_ram = 32
+#        workergroup.search_params: raise gpu_ram>=31, dph_total<=0.65
+#        template.disk_gb = 75 (Q4 PLE) or 85 (Q8_0 PLE)
+#   3. Multimodal Vision (+0.89 GB):
+#        strata.vision_file = "Qwen4-35B-A3B-Vision.strata"
+#   4. Basalt NVFP4 engine (300-1000 tok/s, Blackwell sm_120 + CUDA 13 only):
+#        Add engine = "basalt" backend + custom CUDA 13 Docker image built from
+#        jesdga95/basalt with nokeepai/Qwen4-35B-A3B-Unbound-Basalt (34.38 GB
+#        IQ4_NL PLE), filtering compute_cap>=1200 cuda_max_good>=13.0 cpu_ram>=48
+#        pcie_bw>=20 and auto-tuning resident-budget-gib for 16-48 GB cards.
+#   5. Embeddings (if needed later by Limelight/SillyTavern):
+#        Run Qwen3-Embedding-0.6B locally on mini-server (CPU or RX 480) or as
+#        a tiny sidecar container; Strata does not bundle llama-server.
+
+engine = "strata"
+
+[model]
+served_name = "qwen4-unbound"
+repo        = "nokeepai/Qwen4-35B-A3B-Unbound-Strata"
+file        = "Qwen4-35B-A3B-Unbound-Balanced.strata"
+revision    = "v1.4"
+
+[strata]
+image           = "ghcr.io/niko1221/strata:latest-cuda13"
+ple_file        = "Qwen4-35B-A3B-PLE-Q4.gguf"
+mtp_file        = "Qwen4-35B-A3B-Unbound-MTP.strata"
+spec            = 2
+# vision_file   = "Qwen4-35B-A3B-Vision.strata"
+tokenizer_files = [
+  "tokenizer/tokenizer.json",
+  "tokenizer/tokenizer_config.json",
+  "tokenizer/chat_template.jinja",
+  "tokenizer/generation_config.json",
+  "tokenizer/tiktoken.model",
+]
+ctx             = 65536
+parallel        = 2
+kv              = "int8"
+route_tail_skip = 0        # keep 0 so Strata never silently drops tail expert routes
+aliases         = ["default"]
+min_vram_gb     = 22
+min_ram_gb      = 30
+
+[endpoint]
+name               = "qwen4-unbound"
+max_workers        = 1
+cold_workers       = 0
+min_load           = 0
+target_util        = 0.9
+cold_mult          = 1.0
+inactivity_timeout = 1800
+schedule_tz        = "America/Chicago"
+cold_hours         = "Mon-Fri 14:00-24:00, Sat-Sun 08:00-24:00"
+cold_hours_workers = 1
+warm_hours         = ""
+warm_min_load      = 1
+
+[workergroup]
+test_workers  = 1
+gpu_ram       = 24
+search_params = "num_gpus=1 gpu_ram>=23 cpu_ram>=32 dph_total<=0.45 cuda_max_good>=13.0 compute_cap>=800 inet_down>=500 reliability>0.98 direct_port_count>=1 inet_down_cost<=0.01 cpu_arch=amd64 gpu_name!=CMP_170HX"
+
+[limits]
+max_hourly_usd   = 1.00
+max_workers_cap  = 2
+on_breach        = "pause"
+manual_ttl_s     = 14400
+stuck_grace_s    = 600
+rent_attempts    = 3
+orphan_min_age_s = 900
+
+[template]
+name    = "llmapi-orchestrator-qwen4-strata"
+disk_gb = 65
+
+[boot]
+orch_repo        = "klutzydrummer/vastai-llmapi-orchestrator"
+orch_ref         = "main"
+deadline_s       = 2400
+download_max_s   = 3600
+load_timeout_s   = 900
+pyworker_ref     = "60cfeca889f979fd73cf9e00adcd7b0ebc016fdc"
+vast_sdk_version = "1.8.3"

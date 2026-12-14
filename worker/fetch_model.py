@@ -105,8 +105,10 @@ def _http_json(url, data=None, timeout=30):
         return json.loads(r.read().decode())
 
 
-def hub_file_info(repo, revision, path):
-    """Return (size, sha256) the Hub reports for repo@revision:path."""
+def hub_file_info(repo, revision, path, require_lfs=True):
+    """Return (size, digest) the Hub reports for repo@revision:path.
+    LFS files return bare sha256 hex; non-LFS files (when require_lfs=False)
+    return 'gitsha1:<oid>' so small tokenizer/config blobs are still verified."""
     q_repo = urllib.parse.quote(repo, safe="/")
     q_rev = urllib.parse.quote(revision, safe="")
     last = None
@@ -133,11 +135,36 @@ def hub_file_info(repo, revision, path):
             lfs = it.get("lfs") or {}
             sha = lfs.get("oid") or lfs.get("sha256")
             size = lfs.get("size", it.get("size"))
-            if not sha or not size:
-                raise FetchError(f"{repo}:{path} is not an LFS file; cannot verify it", EXIT_CONFIG)
-            return int(size), sha.lower()
+            if sha and size:
+                return int(size), sha.lower()
+            if not require_lfs and size is not None:
+                oid = (it.get("oid") or "").lower()
+                digest = f"gitsha1:{oid}" if oid else f"size:{int(size)}"
+                return int(size), digest
+            raise FetchError(f"{repo}:{path} is not an LFS file; cannot verify it", EXIT_CONFIG)
     raise FetchError(f"{path} does not exist in {repo}@{revision} "
                      f"(check the exact filename, including case)", EXIT_CONFIG)
+
+
+def git_blob_sha1_of(path):
+    size = os.path.getsize(path)
+    h = hashlib.sha1()
+    h.update(f"blob {size}\0".encode())
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(8 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def verify_digest(path, expected):
+    if expected.startswith("gitsha1:"):
+        return git_blob_sha1_of(path) == expected.split(":", 1)[1]
+    if expected.startswith("size:"):
+        return str(os.path.getsize(path)) == expected.split(":", 1)[1]
+    return sha256_of(path) == expected
 
 
 def sha256_of(path):
@@ -354,7 +381,7 @@ def fetch(repo, revision, path, info=None):
         os.remove(dest)
         have = 0
     if have == size and not os.path.exists(dest + ".aria2"):
-        if sha256_of(dest) == sha:
+        if verify_digest(dest, sha):
             write_marker(dest, size, sha)
             log(f"{path}: existing file verified")
             return dest
@@ -394,12 +421,12 @@ def fetch(repo, revision, path, info=None):
             log(f"{e}; retry {attempt}/{MAX_ATTEMPTS - 1} in {wait}s")
             time.sleep(wait)
 
-    if not is_gguf(dest):
+    if path.lower().endswith(".gguf") and not is_gguf(dest):
         os.remove(dest)
         raise FetchError(f"{path} is not a GGUF file (bad magic)", EXIT_VERIFY)
-    if sha256_of(dest) != sha:
+    if not verify_digest(dest, sha):
         os.remove(dest)
-        raise FetchError(f"{path} sha256 mismatch after download; file removed", EXIT_VERIFY)
+        raise FetchError(f"{path} digest mismatch after download; file removed", EXIT_VERIFY)
     write_marker(dest, size, sha)
     log(f"{path}: verified")
     return dest
@@ -418,29 +445,57 @@ def main():
     os.makedirs(MODELS_DIR, exist_ok=True)
     log("Hugging Face token: " + ("set (HF_TOKEN)" if HF_TOKEN else
                                   "not set; Hugging Face gives unauthenticated downloads lower rate limits"))
-    jobs = [("MODEL_PATH", model_repo, model_rev, model_file)]
+    # Each job: (env_key_or_None, repo, rev, path, require_lfs)
+    jobs = [("MODEL_PATH", model_repo, model_rev, model_file, True)]
     if mm_file:
-        jobs.append(("MMPROJ_PATH", mm_repo, mm_rev, mm_file))
+        jobs.append(("MMPROJ_PATH", mm_repo, mm_rev, mm_file, True))
     embed_file = os.environ.get("EMBED_FILE", "").strip()
     if embed_file:
         embed_repo = os.environ.get("EMBED_REPO", "").strip()
         if not embed_repo:
             raise FetchError("EMBED_FILE is set but EMBED_REPO is not", EXIT_CONFIG)
         embed_rev = os.environ.get("EMBED_REVISION", "").strip() or "main"
-        jobs.append(("EMBED_PATH", embed_repo, embed_rev, embed_file))
+        jobs.append(("EMBED_PATH", embed_repo, embed_rev, embed_file, True))
+
+    # Optional Strata auxiliary files (PLE table, MTP drafter, vision pack, tokenizer files).
+    for key, f_env, r_env, rev_env in (
+        ("STRATA_PLE_PATH", "STRATA_PLE_FILE", "STRATA_PLE_REPO", "STRATA_PLE_REVISION"),
+        ("STRATA_MTP_PATH", "STRATA_MTP_FILE", "STRATA_MTP_REPO", "STRATA_MTP_REVISION"),
+        ("STRATA_VISION_PATH", "STRATA_VISION_FILE", "STRATA_VISION_REPO", "STRATA_VISION_REVISION"),
+    ):
+        f_val = os.environ.get(f_env, "").strip()
+        if f_val:
+            r_val = os.environ.get(r_env, "").strip() or model_repo
+            rev_val = os.environ.get(rev_env, "").strip() or model_rev
+            jobs.append((key, r_val, rev_val, f_val, True))
+
+    tok_raw = os.environ.get("STRATA_TOKENIZER_FILES", "").strip()
+    tok_files = [t.strip() for t in tok_raw.replace(";", ",").split(",") if t.strip()]
+    tok_repo = os.environ.get("STRATA_TOKENIZER_REPO", "").strip() or model_repo
+    tok_rev = os.environ.get("STRATA_TOKENIZER_REVISION", "").strip() or model_rev
+    for idx, tf in enumerate(tok_files):
+        jobs.append((f"_STRATA_TOK_{idx}", tok_repo, tok_rev, tf, False))
 
     # Every file's size up front, so the time budget check knows how much is
     # still to come after the file being downloaded.
-    infos = [hub_file_info(repo, rev, path) for _, repo, rev, path in jobs]
+    infos = [hub_file_info(repo, rev, path, require_lfs=req_lfs)
+             for _, repo, rev, path, req_lfs in jobs]
     todo = [0 if marker_ok(dest_for(repo, path), *info) else info[0]
-            for (_, repo, _, path), info in zip(jobs, infos)]
+            for (_, repo, _, path, _), info in zip(jobs, infos)]
     if sum(todo):
         log(f"{sum(todo) / 1024**3:.1f} GiB to download, budget DOWNLOAD_MAX_S={MAX_S:.0f}s "
             f"(needs {sum(todo) / MAX_S / 1e6:.1f} MB/s on average)")
     paths = {}
-    for i, ((key, repo, rev, path), info) in enumerate(zip(jobs, infos)):
+    tok_dests = []
+    for i, ((key, repo, rev, path, _), info) in enumerate(zip(jobs, infos)):
         LATER[0] = sum(todo[i + 1:])
-        paths[key] = fetch(repo, rev, path, info)
+        dest = fetch(repo, rev, path, info)
+        if key.startswith("_STRATA_TOK_"):
+            tok_dests.append(dest)
+        else:
+            paths[key] = dest
+    if tok_dests:
+        paths["STRATA_TOKENIZER_DIR"] = os.path.dirname(tok_dests[0])
 
     os.makedirs(os.path.dirname(PATHS_ENV), exist_ok=True)
     with open(PATHS_ENV, "w") as f:
