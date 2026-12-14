@@ -56,3 +56,21 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
+
+      # Thin Vast.ai-compatible Strata worker wrapper image (published on the
+      # same public GHCR package under strata-* tags so Vast hosts can pull
+      # anonymously without changing package visibility).
+      - name: Build and publish Strata worker wrapper
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.strata
+          push: ${{ github.ref == 'refs/heads/main' }}
+          tags: |
+            ${{ env.IMAGE }}:strata-latest
+            ${{ env.IMAGE }}:strata-sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=strata
+          cache-to: type=gha,mode=max,scope=strata

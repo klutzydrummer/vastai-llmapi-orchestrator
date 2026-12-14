@@ -1,0 +1,23 @@
+# Thin Vast.ai worker wrapper around the upstream Strata CUDA 13 image.
+# Upstream sets `ENV HOME=/data/home` + `VOLUME /data` without creating
+# `/data/home`, which causes Vast.ai's `ssh=True` dynamic wrapper build
+# (`echo 'PS1=...' >> ~/.bashrc`) to fail. Setting `HOME=/root` fixes the
+# Vast build, and pre-installing boot.sh's small OS dependencies avoids
+# apt-get latency on every cold start.
+FROM ghcr.io/niko1221/strata:latest-cuda13
+
+ENV HOME=/root
+
+RUN set -e; \
+    mkdir -p /root /data/home; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      curl \
+      git \
+      openssl \
+      python3 \
+      python3-venv; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/*
+
+ENTRYPOINT []
+CMD ["/bin/bash"]
