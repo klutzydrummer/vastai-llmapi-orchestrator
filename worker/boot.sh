@@ -293,6 +293,7 @@ fi
 # ── start the PyWorker early, so the autoscaler sees this worker loading ──────
 if [ "$ORCH_SKIP_PYWORKER" != "1" ]; then
     export BACKEND=llama
+    export ENGINE STRATA_PARALLEL
     export MODEL_LOG
     export MODEL_LOAD_LOG_MSG="$READY_MARK"
     export MODEL_ERROR_LOG_MSGS="$FATAL_MARK

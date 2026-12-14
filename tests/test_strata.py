@@ -361,6 +361,27 @@ esac
                       and (info.get("chat") or {}).get("ctx_per_slot") == 65536
                       and (info.get("chat") or {}).get("ctx_total") == 131072,
                       json.dumps(info))
+
+                import pyworker_worker
+                saved_model = os.environ.get("LLAMA_MODEL")
+                os.environ["LLAMA_MODEL"] = "qwen4-unbound"
+                try:
+                    bench_payload = pyworker_worker.chat_benchmark_generator()
+                finally:
+                    if saved_model is None:
+                        os.environ.pop("LLAMA_MODEL", None)
+                    else:
+                        os.environ["LLAMA_MODEL"] = saved_model
+                req = urllib.request.Request(
+                    "http://127.0.0.1:18000/v1/chat/completions",
+                    data=json.dumps(bench_payload).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    bench_resp = json.loads(resp.read().decode())
+                check("Strata pyworker chat_benchmark_generator succeeds against router/strata",
+                      resp.status == 200 and bench_resp.get("choices"),
+                      json.dumps(bench_resp))
         finally:
             proc.terminate()
             try:
@@ -416,9 +437,67 @@ def test_deploy_strata_config():
             sys.modules.pop(mod, None)
 
 
+def test_pyworker_strata_handlers():
+    import pyworker_worker
+
+    class FakeBench:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    class FakeHandler:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    def dummy_comp():
+        return {"prompt": "hi", "max_tokens": 10}
+
+    def dummy_parser(r):
+        return r
+
+    saved = {k: os.environ.get(k) for k in ("ENGINE", "STRATA_PARALLEL", "LLAMA_MODEL", "EMBED_SERVED_NAME")}
+    try:
+        os.environ["ENGINE"] = "strata"
+        os.environ["STRATA_PARALLEL"] = "2"
+        os.environ["LLAMA_MODEL"] = "qwen4-unbound"
+        os.environ.pop("EMBED_SERVED_NAME", None)
+        eng, handlers = pyworker_worker.build_handlers(dummy_comp, dummy_parser, FakeHandler, FakeBench)
+        routes = [h.route for h in handlers]
+        chat_h = next((h for h in handlers if h.route == "/v1/chat/completions"), None)
+        bench = getattr(chat_h, "benchmark_config", None)
+        payload = bench.generator() if bench else {}
+        check("pyworker ENGINE=strata benchmarks /v1/chat/completions and omits /v1/completions",
+              eng == "strata"
+              and routes == ["/v1/chat/completions", "/orch/info"]
+              and bench is not None
+              and bench.concurrency == 2
+              and bench.runs == 2
+              and payload.get("model") == "qwen4-unbound"
+              and isinstance(payload.get("messages"), list)
+              and pyworker_worker.request_workload(payload) == 64.0,
+              f"eng={eng} routes={routes} bench={getattr(bench, '__dict__', None)} payload={payload}")
+
+        os.environ["ENGINE"] = "llama"
+        eng_l, handlers_l = pyworker_worker.build_handlers(dummy_comp, dummy_parser, FakeHandler, FakeBench)
+        routes_l = [h.route for h in handlers_l]
+        comp_h = next((h for h in handlers_l if h.route == "/v1/completions"), None)
+        check("pyworker ENGINE=llama preserves /v1/completions benchmark",
+              eng_l == "llama"
+              and routes_l == ["/v1/completions", "/v1/chat/completions", "/orch/info"]
+              and getattr(comp_h, "benchmark_config", None) is not None
+              and comp_h.benchmark_config.generator is dummy_comp,
+              f"eng={eng_l} routes={routes_l}")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
     test_fetch_strata_files()
     test_strata_boot_e2e()
+    test_pyworker_strata_handlers()
     test_deploy_strata_config()
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
