@@ -67,7 +67,7 @@ class Fake:
         return web.json_response({"choices": [{"message": {"role": "assistant", "content": "Hello there"}}]})
 
 
-async def make_shim(**overrides):
+async def make_shim(vast_client=None, **overrides):
     cfg = shim_mod.Config(vast_api_key="k", endpoint_name="ep", served_model_name="waifu",
                           port=SHIM_PORT, keepalive_interval=0.5, request_timeout=8,
                           fast_fail_window=0.3, max_retries=2)
@@ -80,7 +80,7 @@ async def make_shim(**overrides):
     client.get_ssl_context = no_ssl
     await client.__aenter__()
     ep = Endpoint(client, name="ep", id=1, api_key="k")
-    s = shim_mod.Shim(cfg, client=client, endpoint=ep)
+    s = shim_mod.Shim(cfg, client=client, endpoint=ep, vast_client=vast_client)
     runner = web.AppRunner(shim_mod.make_app(s))
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", SHIM_PORT).start()
@@ -287,6 +287,40 @@ async def main():
             d = await r.json()
         assert d["live_fresh"] and d["live"]["chat"]["ctx_per_slot"] == 16384 and os.path.exists(cache), d
         ok("worker info is refreshed right after client work")
+        # Vast Serverless autoscaler reports warm ready workers as "idle" (or "ready"/"working").
+        fake.workers = [{"id": 5, "status": "idle"}]
+        fake.costs.clear()
+        fake.paths.clear()
+        s._info = None
+        await asyncio.sleep(0.3)
+        async with http.post(base + "/v1/chat/completions", json={"messages": [], "max_tokens": 5}) as r:
+            await r.read()
+        for _ in range(30):
+            if "/orch/info" in fake.paths:
+                break
+            await asyncio.sleep(0.1)
+        assert fake.paths == ["/v1/chat/completions", "/orch/info"], fake.paths
+        for _ in range(30):
+            if s._info is not None:
+                break
+            await asyncio.sleep(0.05)
+        async with http.get(base + "/info.json") as r:
+            d = await r.json()
+        assert d["live_fresh"] and d["live"]["chat"]["ctx_per_slot"] == 16384, d
+        ok("worker info is refreshed and live_fresh is true when autoscaler reports idle")
+        # Stopped worker must NOT trigger an info refresh or report live_fresh.
+        fake.workers = [{"id": 5, "status": "stopped"}]
+        fake.costs.clear()
+        fake.paths.clear()
+        await asyncio.sleep(0.3)
+        async with http.post(base + "/v1/chat/completions", json={"messages": [], "max_tokens": 5}) as r:
+            await r.read()
+        await asyncio.sleep(0.5)
+        assert fake.paths == ["/v1/chat/completions"] and len(fake.costs) == 1, (fake.paths, fake.costs)
+        async with http.get(base + "/info.json") as r:
+            d = await r.json()
+        assert not d["live_fresh"], d
+        ok("info refresh skipped and live_fresh is false when worker is stopped")
         # A finished request while no worker is listed running: no info
         # request, since a routed one would start a worker.
         fake.workers = []
@@ -326,6 +360,96 @@ async def main():
             assert r.status == 200 and "models" in await r.json()
     ok("SHIM_API_KEY enforced")
     await runner.cleanup()
+
+    # paused endpoint detection, fast-fail on completions, and resume on POST /wake
+    class FakeVast:
+        def __init__(self, state="stopped", fail_update=False):
+            self.state = state
+            self.fail_update = fail_update
+            self.updates = []
+
+        def show_endpoints(self):
+            return [{
+                "id": 48989,
+                "endpoint_name": "ep",
+                "endpoint_state": self.state,
+                "max_workers": 1,
+                "cold_workers": 1,
+                "min_load": 0,
+                "target_util": 0.9,
+                "cold_mult": 1.5,
+                "inactivity_timeout": 600,
+            }]
+
+        def update_endpoint(self, ep_id, **kwargs):
+            if self.fail_update:
+                raise RuntimeError("vast API unavailable")
+            self.updates.append((ep_id, kwargs))
+            self.state = kwargs["endpoint_state"]
+            return {"success": True}
+
+    fake_vast = FakeVast(state="stopped")
+    fake.workers = [{"id": 7, "status": "exited"}]
+    fake.paths.clear()
+    fake.ready_at = time.time() + 0.8
+    s, runner = await make_shim(vast_client=fake_vast, endpoint_state_ttl=0.01)
+    async with ClientSession() as http:
+        async with http.get(base + "/info.json") as r:
+            d = await r.json()
+        assert d["paused"] is True and d["endpoint_state"] == "stopped" and d["state"] == "paused" and not d["live_fresh"], d
+        async with http.get(base + "/status") as r:
+            d = await r.json()
+        assert d["paused"] is True and d["endpoint_state"] == "stopped" and d["state"] == "paused", d
+        ok("paused endpoint reported in /info.json and /status")
+
+        # Completions fail fast with 503 endpoint_paused without queueing on autoscaler
+        async with http.post(base + "/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}) as r:
+            assert r.status == 503, r.status
+            err = await r.json()
+        assert err["error"]["code"] == "endpoint_paused" and "paused" in err["error"]["message"].lower(), err
+        assert fake.paths == [], fake.paths
+        ok("chat completions fail fast with 503 when endpoint is paused")
+
+        # POST /wake resumes paused endpoint preserving limits, transitions state -> waking, and dispatches wake
+        async with http.post(base + "/wake") as r:
+            assert r.status == 202, r.status
+            w = await r.json()
+        assert w["ok"] is True and w["resumed"] is True and w["endpoint_state"] == "active" and w["state"] == "waking", w
+        assert len(fake_vast.updates) == 1, fake_vast.updates
+        ep_id, upd = fake_vast.updates[0]
+        assert ep_id == 48989 and upd["endpoint_state"] == "active" and upd["max_workers"] == 1 and upd["inactivity_timeout"] == 600, (ep_id, upd)
+        async with http.get(base + "/info.json") as r:
+            d = await r.json()
+        assert d["paused"] is False and d["endpoint_state"] == "active" and d["state"] == "waking", d
+        for _ in range(30):
+            if "/v1/completions" in fake.paths:
+                break
+            await asyncio.sleep(0.05)
+        assert "/v1/completions" in fake.paths, fake.paths
+        ok("POST /wake resumes paused endpoint with preserved limits and triggers wake")
+
+        # Once active, chat completions proceed normally
+        fake.ready_at = 0.0
+        fake.workers = [{"id": 7, "status": "idle"}]
+        async with http.post(base + "/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}) as r:
+            assert r.status == 200, r.status
+        async with http.get(base + "/info.json") as r:
+            d = await r.json()
+        assert d["state"] == "ready" and d["paused"] is False, d
+        ok("resumed endpoint serves chat completions and reports ready")
+    await runner.cleanup()
+
+    # POST /wake reports 502 if Vast API fails while resuming paused endpoint
+    bad_vast = FakeVast(state="stopped", fail_update=True)
+    s, runner = await make_shim(vast_client=bad_vast, endpoint_state_ttl=0.01)
+    async with ClientSession() as http:
+        async with http.post(base + "/wake") as r:
+            assert r.status == 502, r.status
+            w = await r.json()
+        assert w["ok"] is False and "resume" in w["error"].lower(), w
+    ok("POST /wake returns 502 when Vast resume fails")
+    await runner.cleanup()
+
     await frunner.cleanup()
     print(f"---- {len(PASSED)} passed")
 

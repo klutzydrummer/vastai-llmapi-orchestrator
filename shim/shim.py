@@ -91,6 +91,7 @@ class Config:
     info_cache: str = ""              # last worker info, kept across restarts; "" = memory only
     info_timeout: float = 20.0        # how long an /orch/info refresh waits on the running worker
     info_min_interval: float = 30.0   # at most one /orch/info refresh per this many seconds
+    endpoint_state_ttl: float = 5.0   # cache Vast endpoint_state lookups for this many seconds
 
     @classmethod
     def from_env(cls):
@@ -116,6 +117,7 @@ class Config:
                                                                    ".info-cache.json")),
             info_timeout=float(os.environ.get("INFO_TIMEOUT", "20")),
             info_min_interval=float(os.environ.get("INFO_MIN_INTERVAL", "30")),
+            endpoint_state_ttl=float(os.environ.get("ENDPOINT_STATE_TTL", "5")),
         )
 
 
@@ -126,16 +128,28 @@ class UpstreamError(Exception):
         self.body = body
 
 
-def _error_body(status, message):
-    return {"error": {"message": message, "type": "orchestrator_error", "code": status}}
+def _error_body(status, message, code=None):
+    return {"error": {"message": message, "type": "orchestrator_error", "code": code or status}}
 
 
 class Shim:
-    def __init__(self, cfg: Config, client=None, endpoint=None):
+    _PRESERVE_ENDPOINT_FIELDS = (
+        "min_load", "min_cold_load", "target_util", "cold_mult",
+        "cold_workers", "max_workers", "max_queue_time", "target_queue_time",
+        "inactivity_timeout",
+    )
+
+    def __init__(self, cfg: Config, client=None, endpoint=None, vast_client=None):
         self.cfg = cfg
         self.client = client
+        self._vast = vast_client
         self._endpoint = endpoint
+        self._injected_endpoint = endpoint is not None
         self._endpoint_lock = asyncio.Lock()
+        self._ep_meta, self._ep_meta_at, self._ep_meta_lock = None, 0.0, asyncio.Lock()
+        self._wake_lock = asyncio.Lock()
+        self._wake_inflight = False
+        self._wake_error = None
         self.stats = {"requests": 0, "errors": 0, "last_wait_s": None, "last_ok_at": None}
         self._info, self._info_at, self._info_lock = None, 0.0, asyncio.Lock()
         self._info_tried, self._info_error = 0.0, None
@@ -152,6 +166,9 @@ class Shim:
             from vastai import CoroutineServerless
             self.client = CoroutineServerless(api_key=self.cfg.vast_api_key)
             await self.client.__aenter__()
+            if self._vast is None:
+                from vastai import VastAI
+                self._vast = VastAI(api_key=self.cfg.vast_api_key)
 
     async def stop(self, app):
         if self.client is not None:
@@ -231,15 +248,112 @@ class Shim:
         return web.json_response({"object": "list", "data": [{
             "id": i, "object": "model", "created": 0, "owned_by": "vast-serverless"} for i in ids]})
 
+    @staticmethod
+    def _worker_ready(worker) -> bool:
+        return str(getattr(worker, "status", "")).lower().strip() in {"running", "idle", "ready", "working"}
+
+    @staticmethod
+    def _worker_sleeping(worker) -> bool:
+        return str(getattr(worker, "status", "")).lower().strip() in {
+            "stopped", "exited", "offline", "destroyed", "inactive",
+        }
+
+    @staticmethod
+    def _is_paused_state(endpoint_state) -> bool:
+        return str(endpoint_state or "").lower().strip() in {"stopped", "paused", "inactive"}
+
+    @staticmethod
+    def _extract_endpoint_state(ep_meta):
+        if isinstance(ep_meta, dict) and ep_meta.get("endpoint_state"):
+            return str(ep_meta["endpoint_state"]).lower().strip()
+        return None
+
+    async def _get_endpoint_meta(self, force=False):
+        if self._vast is None:
+            return None
+        now = time.time()
+        if not force and self._ep_meta is not None and (now - self._ep_meta_at) < self.cfg.endpoint_state_ttl:
+            return self._ep_meta
+        async with self._ep_meta_lock:
+            now = time.time()
+            if not force and self._ep_meta is not None and (now - self._ep_meta_at) < self.cfg.endpoint_state_ttl:
+                return self._ep_meta
+            try:
+                raw = await asyncio.to_thread(self._vast.show_endpoints)
+                rows = raw if isinstance(raw, list) else (
+                    raw.get("results") or raw.get("endpoints") or []
+                    if isinstance(raw, dict) else []
+                )
+                ep_id = getattr(self._endpoint, "id", None)
+                match = next((r for r in rows if isinstance(r, dict) and r.get("endpoint_name") == self.cfg.endpoint_name), None)
+                if match is None and ep_id is not None:
+                    match = next((r for r in rows if isinstance(r, dict) and r.get("id") == ep_id), None)
+                if match is not None:
+                    self._ep_meta = dict(match)
+                    self._ep_meta_at = time.time()
+                return self._ep_meta
+            except Exception as e:
+                log.warning("endpoint state lookup failed: %s", e)
+                return self._ep_meta
+
+    async def _resume_endpoint(self, ep_meta):
+        if self._vast is None:
+            raise RuntimeError("Vast API client is not configured on this shim")
+        if not isinstance(ep_meta, dict) or ep_meta.get("id") is None:
+            raise RuntimeError(f"endpoint {self.cfg.endpoint_name!r} metadata not found")
+        kwargs = {
+            "endpoint_name": ep_meta.get("endpoint_name") or self.cfg.endpoint_name,
+            "endpoint_state": "active",
+        }
+        for key in self._PRESERVE_ENDPOINT_FIELDS:
+            if ep_meta.get(key) is not None:
+                kwargs[key] = ep_meta[key]
+        if ep_meta.get("autoscaler_instance") is not None:
+            kwargs["auto_instance"] = ep_meta["autoscaler_instance"]
+        await asyncio.to_thread(self._vast.update_endpoint, int(ep_meta["id"]), **kwargs)
+        updated = dict(ep_meta)
+        updated["endpoint_state"] = "active"
+        self._ep_meta = updated
+        self._ep_meta_at = time.time()
+        if not self._injected_endpoint:
+            self._endpoint = None
+        log.info("resumed paused Vast endpoint %s (id=%s)", kwargs["endpoint_name"], ep_meta["id"])
+        return updated
+
+    def _compute_state(self, endpoint_state, workers, wake_inflight=None):
+        if self._is_paused_state(endpoint_state):
+            return "paused"
+        if any(self._worker_ready(w) for w in workers):
+            return "ready"
+        if any(not self._worker_sleeping(w) for w in workers):
+            return "waking"
+        if self._wake_inflight if wake_inflight is None else wake_inflight:
+            return "waking"
+        return "sleeping"
+
     async def status(self, request):
         if not self._authorized(request):
             return web.json_response(_error_body(401, "unauthorized"), status=401)
-        out = {"endpoint": self.cfg.endpoint_name, "shim": self.stats}
+        ep_meta = await self._get_endpoint_meta()
+        ep_state = self._extract_endpoint_state(ep_meta)
+        paused = self._is_paused_state(ep_state)
+        out = {
+            "endpoint": self.cfg.endpoint_name,
+            "endpoint_state": ep_state,
+            "paused": paused,
+            "shim": self.stats,
+        }
+        workers = []
         try:
             workers = await self.client.get_endpoint_workers(await self.endpoint())
             out["workers"] = [asdict(w) for w in workers]
         except Exception as e:
             out["workers_error"] = str(e)
+        wake_inflight = self._wake_inflight
+        out["wake_inflight"] = wake_inflight
+        if self._wake_error:
+            out["wake_error"] = self._wake_error
+        out["state"] = self._compute_state(ep_state, workers, wake_inflight=wake_inflight)
         return web.json_response(out)
 
     async def info_page(self, request):
@@ -254,17 +368,28 @@ class Shim:
         work instead (_refresh_info)."""
         if not self._authorized(request):
             return web.json_response(_error_body(401, "unauthorized"), status=401)
+        ep_meta = await self._get_endpoint_meta()
+        ep_state = self._extract_endpoint_state(ep_meta)
+        paused = self._is_paused_state(ep_state)
         out = {"endpoint": self.cfg.endpoint_name,
+               "endpoint_state": ep_state,
+               "paused": paused,
                "models": {"chat": self.cfg.served_model_name, "embedding": self.cfg.embed_model_name or None},
                "api_key_required": bool(self.cfg.shim_api_key), "workers": [], "live_fresh": False}
         running = False
+        workers = []
         try:
             workers = await self.client.get_endpoint_workers(await self.endpoint())
             out["workers"] = [{"id": w.id, "status": w.status, "reqs_working": w.reqs_working} for w in workers]
-            running = any(str(w.status).lower() == "running" for w in workers)
+            running = any(self._worker_ready(w) for w in workers)
         except Exception as e:
             out["workers_error"] = str(e)[:300]
-        out["live_fresh"] = running and self._info is not None
+        wake_inflight = self._wake_inflight
+        out["wake_inflight"] = wake_inflight
+        if self._wake_error:
+            out["wake_error"] = self._wake_error
+        out["state"] = self._compute_state(ep_state, workers, wake_inflight=wake_inflight)
+        out["live_fresh"] = (not paused) and running and self._info is not None
         if self._info_error:
             out["live_error"] = self._info_error
         out["live"], out["live_at"] = self._info, (self._info_at or None)
@@ -282,10 +407,13 @@ class Shim:
     async def _refresh_info(self):
         async with self._info_lock:
             try:
-                # Only a worker the autoscaler lists as running: a routed
-                # request with none running would start one.
+                ep_meta = await self._get_endpoint_meta()
+                if self._is_paused_state(self._extract_endpoint_state(ep_meta)):
+                    return
+                # Only a worker the autoscaler lists as ready/active: a routed
+                # request with none up would start one.
                 workers = await self.client.get_endpoint_workers(await self.endpoint())
-                if not any(str(w.status).lower() == "running" for w in workers):
+                if not any(self._worker_ready(w) for w in workers):
                     return
                 result = await self._dispatch("/orch/info", {}, False, cost=1, timeout=self.cfg.info_timeout)
                 if not isinstance(result.get("response"), dict):
@@ -311,6 +439,29 @@ class Shim:
         if not self._authorized(request):
             return web.json_response(_error_body(401, "unauthorized"), status=401)
 
+        resumed = False
+        async with self._wake_lock:
+            ep_meta = await self._get_endpoint_meta(force=True)
+            ep_state = self._extract_endpoint_state(ep_meta)
+            if self._is_paused_state(ep_state):
+                try:
+                    ep_meta = await self._resume_endpoint(ep_meta)
+                    ep_state = self._extract_endpoint_state(ep_meta)
+                    resumed = True
+                except Exception as e:
+                    self._wake_error = str(e)[:300]
+                    log.warning("wake: failed to resume paused endpoint: %s", e)
+                    return web.json_response(
+                        {"ok": False, "resumed": False, "endpoint_state": ep_state,
+                         "error": f"failed to resume paused endpoint: {e}"},
+                        status=502,
+                    )
+
+            self._wake_error = None
+            should_dispatch = not self._wake_inflight
+            if should_dispatch:
+                self._wake_inflight = True
+
         async def _go():
             # With an embedding model the request goes to that llama-server,
             # so waking a worker that is already up doesn't take a chat slot
@@ -325,10 +476,23 @@ class Shim:
                 log.info("wake: a worker is ready")
                 self._after_work()
             except Exception as e:
+                self._wake_error = str(e)[:300]
                 log.warning("wake failed: %s", e)
+            finally:
+                self._wake_inflight = False
 
-        asyncio.create_task(_go())
-        return web.json_response({"ok": True, "message": "worker requested"}, status=202)
+        if should_dispatch:
+            asyncio.create_task(_go())
+        return web.json_response(
+            {
+                "ok": True,
+                "resumed": resumed,
+                "endpoint_state": ep_state,
+                "state": "waking",
+                "message": "endpoint resumed; worker requested" if resumed else "worker requested",
+            },
+            status=202,
+        )
 
     async def generate(self, request, route):
         if not self._authorized(request):
@@ -347,6 +511,21 @@ class Shim:
             body.pop("stream", None)
         else:
             body["model"] = self.cfg.served_model_name
+
+        ep_meta = await self._get_endpoint_meta()
+        ep_state = self._extract_endpoint_state(ep_meta)
+        if self._is_paused_state(ep_state):
+            self.stats["errors"] += 1
+            return web.json_response(
+                _error_body(
+                    503,
+                    f"LLM endpoint {self.cfg.endpoint_name!r} is paused (endpoint_state={ep_state}). "
+                    "Click Wake LLM in Limelight (or run 'llmapi resume') before sending messages.",
+                    code="endpoint_paused",
+                ),
+                status=503,
+            )
+
         stream = bool(body.get("stream"))
         self.stats["requests"] += 1
         t0 = time.time()

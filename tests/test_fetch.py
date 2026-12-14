@@ -92,5 +92,31 @@ def run_with_progress_judges_recent_speed():
     raise AssertionError("with the whole download as the window, the slow start should have failed it")
 
 
+@case
+def mid_download_pause_raises_retryable_fetch_error_not_too_slow():
+    """a pause after bytes have landed (e.g. hf_xet flush) trips STALL_S -> FetchError, not fatal TooSlow"""
+    with tempfile.TemporaryDirectory() as d:
+        dest = os.path.join(d, "f")
+        writer = ("import sys,time\n"
+                  "f=open(sys.argv[1],'wb')\n"
+                  "f.write(b'x'*50000); f.flush()\n"
+                  "time.sleep(10)\n")
+        saved = fm.PROBE_S, fm.RECENT_S, fm.STALL_S, fm.MAX_S, fm.MIN_RATE, fm.STARTED, fm.PROGRESS_S
+        fm.PROBE_S, fm.RECENT_S, fm.STALL_S, fm.MAX_S, fm.MIN_RATE, fm.PROGRESS_S = 1.0, 0.5, 2.5, 30.0, 0, 0.5
+        fm.STARTED = time.time()
+        fm.LATER[0] = 0
+        try:
+            fm.run_with_progress([sys.executable, "-c", writer, dest], lambda: fm.on_disk(dest),
+                                 "f", 10_000_000)
+        except fm.TooSlow as e:
+            raise AssertionError(f"expected retryable FetchError, got fatal TooSlow: {e}")
+        except fm.FetchError as e:
+            assert "no data for" in str(e), e
+            return
+        finally:
+            fm.PROBE_S, fm.RECENT_S, fm.STALL_S, fm.MAX_S, fm.MIN_RATE, fm.STARTED, fm.PROGRESS_S = saved
+        raise AssertionError("expected FetchError after stall")
+
+
 print(f"---- {len(PASSED)} passed, {len(FAILED)} failed")
 sys.exit(1 if FAILED else 0)

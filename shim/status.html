@@ -120,6 +120,7 @@ function render(d) {
      notes.join("; ") || null],
     ["Chat model file", chat.model_path && chat.model_path.split("/").pop()],
     ["llama.cpp build", chat.build],
+    ["Endpoint state", d.endpoint_state || "unknown"],
     ["Workers", (d.workers || []).map(w => w.id + " " + w.status).join(", ") || (d.workers_error ? "unknown: " + d.workers_error : "none running")],
   ]]);
 
@@ -149,15 +150,20 @@ function render(d) {
   lastText = lines.join("\n");
 
   const st = $("state");
-  if (d.live_fresh) {
+  if (d.paused || d.state === "paused") {
+    st.innerHTML = '<span class="pill warn">paused</span> endpoint is stopped ($0 GPU); wake from Limelight or run <code>llmapi resume</code>';
+  } else if (d.live_fresh) {
     st.innerHTML = '<span class="pill ok">running</span> a worker is up; values from its answer after a request, ' +
       ago(d.live_at) + ". This page never asks the worker itself, so leaving it open doesn't keep a GPU billing";
+  } else if (d.state === "waking") {
+    st.innerHTML = '<span class="pill warn">waking</span> a GPU worker is starting up';
   } else if (d.live) {
     st.innerHTML = '<span class="pill warn">last seen</span> ' + ago(d.live_at) +
       "; no worker is running, so these are the values from the last one";
   } else {
     st.innerHTML = '<span class="pill warn">no worker yet</span> context and slots appear once a worker has run';
   }
+  if (d.wake_error) st.innerHTML += ' <span class="bad">(wake: ' + d.wake_error.replace(/[<>&]/g, "") + ")</span>";
   if (d.live_error) st.innerHTML += ' <span class="bad">(' + d.live_error.replace(/[<>&]/g, "") + ")</span>";
 }
 

@@ -288,7 +288,9 @@ def run_with_progress(cmd, measure, name, size):
         if now - moved_t >= STALL_S:
             _stop(p)
             raise FetchError(f"{name}: no data for {STALL_S:.0f}s, restarting the download", EXIT_DOWNLOAD)
-        if now - t0 >= PROBE_S:
+        # If the download already made progress and paused completely (rate == 0, e.g. hf_xet
+        # flushing chunks to disk), let STALL_S trigger a retryable FetchError instead of a fatal TooSlow.
+        if now - t0 >= PROBE_S and (rate > 0 or got == 0):
             why = too_slow(now - STARTED, max(size - got, 0) + LATER[0], rate)
             if why:
                 _stop(p)
