@@ -92,6 +92,7 @@ class Config:
     info_timeout: float = 20.0        # how long an /orch/info refresh waits on the running worker
     info_min_interval: float = 30.0   # at most one /orch/info refresh per this many seconds
     endpoint_state_ttl: float = 5.0   # cache Vast endpoint_state lookups for this many seconds
+    external_client_cooldown: float = 300.0  # block non-forced sleep if another client used shim recently
 
     @classmethod
     def from_env(cls):
@@ -118,6 +119,7 @@ class Config:
             info_timeout=float(os.environ.get("INFO_TIMEOUT", "20")),
             info_min_interval=float(os.environ.get("INFO_MIN_INTERVAL", "30")),
             endpoint_state_ttl=float(os.environ.get("ENDPOINT_STATE_TTL", "5")),
+            external_client_cooldown=float(os.environ.get("EXTERNAL_CLIENT_COOLDOWN_SECONDS", "300")),
         )
 
 
@@ -150,6 +152,15 @@ class Shim:
         self._wake_lock = asyncio.Lock()
         self._wake_inflight = False
         self._wake_error = None
+        self._active_requests = 0
+        self._idle_event = asyncio.Event()
+        self._idle_event.set()
+        self._last_request_at = None
+        self._last_request_client = None
+        self._client_last_seen = {}
+        self._sleep_lock = asyncio.Lock()
+        self._sleep_draining = False
+        self._drain_task = None
         self.stats = {"requests": 0, "errors": 0, "last_wait_s": None, "last_ok_at": None}
         self._info, self._info_at, self._info_lock = None, 0.0, asyncio.Lock()
         self._info_tried, self._info_error = 0.0, None
@@ -171,6 +182,7 @@ class Shim:
                 self._vast = VastAI(api_key=self.cfg.vast_api_key)
 
     async def stop(self, app):
+        self._cancel_drain()
         if self.client is not None:
             try:
                 await self.client.close()
@@ -296,14 +308,14 @@ class Shim:
                 log.warning("endpoint state lookup failed: %s", e)
                 return self._ep_meta
 
-    async def _resume_endpoint(self, ep_meta):
+    async def _set_endpoint_state(self, ep_meta, target_state: str):
         if self._vast is None:
             raise RuntimeError("Vast API client is not configured on this shim")
         if not isinstance(ep_meta, dict) or ep_meta.get("id") is None:
             raise RuntimeError(f"endpoint {self.cfg.endpoint_name!r} metadata not found")
         kwargs = {
             "endpoint_name": ep_meta.get("endpoint_name") or self.cfg.endpoint_name,
-            "endpoint_state": "active",
+            "endpoint_state": target_state,
         }
         for key in self._PRESERVE_ENDPOINT_FIELDS:
             if ep_meta.get(key) is not None:
@@ -312,17 +324,74 @@ class Shim:
             kwargs["auto_instance"] = ep_meta["autoscaler_instance"]
         await asyncio.to_thread(self._vast.update_endpoint, int(ep_meta["id"]), **kwargs)
         updated = dict(ep_meta)
-        updated["endpoint_state"] = "active"
+        updated["endpoint_state"] = target_state
         self._ep_meta = updated
         self._ep_meta_at = time.time()
         if not self._injected_endpoint:
             self._endpoint = None
-        log.info("resumed paused Vast endpoint %s (id=%s)", kwargs["endpoint_name"], ep_meta["id"])
+        log.info("updated Vast endpoint %s (id=%s) -> %s", kwargs["endpoint_name"], ep_meta["id"], target_state)
         return updated
+
+    async def _resume_endpoint(self, ep_meta):
+        return await self._set_endpoint_state(ep_meta, "active")
+
+    async def _pause_endpoint(self, ep_meta):
+        return await self._set_endpoint_state(ep_meta, "stopped")
+
+    def _cancel_drain(self) -> bool:
+        was = self._sleep_draining
+        self._sleep_draining = False
+        task = self._drain_task
+        self._drain_task = None
+        if task is not None and not task.done():
+            task.cancel()
+        return was
+
+    async def _drain_then_pause(self):
+        try:
+            await self._idle_event.wait()
+            async with self._sleep_lock:
+                if not self._sleep_draining or self._active_requests > 0:
+                    return
+                self._sleep_draining = False
+                self._drain_task = None
+                ep_meta = await self._get_endpoint_meta(force=True)
+                if ep_meta is None:
+                    log.warning("drain pause skipped: endpoint metadata unavailable")
+                    return
+                if not self._is_paused_state(self._extract_endpoint_state(ep_meta)):
+                    await self._pause_endpoint(ep_meta)
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            log.warning("drain pause failed: %s", e)
+            self._sleep_draining = False
+            self._drain_task = None
+
+    def _activity_fields(self):
+        now = time.time()
+        recent_clients = {
+            client: int(max(0, round(now - ts)))
+            for client, ts in self._client_last_seen.items()
+            if (now - ts) <= 3600
+        }
+        return {
+            "active_requests": self._active_requests,
+            "draining": self._sleep_draining,
+            "last_request_at": self._last_request_at,
+            "last_request_seconds_ago": (
+                int(max(0, round(now - self._last_request_at)))
+                if self._last_request_at is not None else None
+            ),
+            "last_request_client": self._last_request_client,
+            "recent_clients": recent_clients,
+        }
 
     def _compute_state(self, endpoint_state, workers, wake_inflight=None):
         if self._is_paused_state(endpoint_state):
             return "paused"
+        if self._sleep_draining:
+            return "draining"
         if any(self._worker_ready(w) for w in workers):
             return "ready"
         if any(not self._worker_sleeping(w) for w in workers):
@@ -342,6 +411,7 @@ class Shim:
             "endpoint_state": ep_state,
             "paused": paused,
             "shim": self.stats,
+            **self._activity_fields(),
         }
         workers = []
         try:
@@ -375,7 +445,8 @@ class Shim:
                "endpoint_state": ep_state,
                "paused": paused,
                "models": {"chat": self.cfg.served_model_name, "embedding": self.cfg.embed_model_name or None},
-               "api_key_required": bool(self.cfg.shim_api_key), "workers": [], "live_fresh": False}
+               "api_key_required": bool(self.cfg.shim_api_key), "workers": [], "live_fresh": False,
+               **self._activity_fields()}
         running = False
         workers = []
         try:
@@ -439,6 +510,7 @@ class Shim:
         if not self._authorized(request):
             return web.json_response(_error_body(401, "unauthorized"), status=401)
 
+        self._cancel_drain()
         resumed = False
         async with self._wake_lock:
             ep_meta = await self._get_endpoint_meta(force=True)
@@ -494,6 +566,121 @@ class Shim:
             status=202,
         )
 
+    async def sleep(self, request):
+        if not self._authorized(request):
+            return web.json_response(_error_body(401, "unauthorized"), status=401)
+
+        body = {}
+        try:
+            raw = await request.text()
+            if raw.strip():
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    body = parsed
+        except Exception:
+            return web.json_response(_error_body(400, "body must be a JSON object"), status=400)
+
+        force = bool(body.get("force", False))
+        drain = bool(body.get("drain", True))
+        caller_client = (body.get("client_app") or request.headers.get("X-Client-App") or "").strip().lower() or None
+        try:
+            cooldown = float(body.get("cooldown_seconds", self.cfg.external_client_cooldown))
+        except (TypeError, ValueError):
+            cooldown = self.cfg.external_client_cooldown
+
+        async with self._sleep_lock:
+            ep_meta = await self._get_endpoint_meta(force=True)
+            ep_state = self._extract_endpoint_state(ep_meta)
+            if self._is_paused_state(ep_state):
+                self._cancel_drain()
+                return web.json_response({
+                    "ok": True,
+                    "state": "paused",
+                    "endpoint_state": ep_state,
+                    "paused": True,
+                    "already_paused": True,
+                })
+
+            if not force and cooldown > 0 and caller_client:
+                now = time.time()
+                other_clients = [
+                    {"client": c, "seconds_ago": int(max(0, round(now - ts)))}
+                    for c, ts in self._client_last_seen.items()
+                    if c != caller_client and (now - ts) < cooldown
+                ]
+                other_clients.sort(key=lambda item: item["seconds_ago"])
+                if other_clients:
+                    lead = other_clients[0]
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error": "external_client_active",
+                            "message": f"Another client ({lead['client']}) used the LLM {lead['seconds_ago']}s ago.",
+                            "clients": other_clients,
+                            "cooldown_seconds": int(cooldown),
+                        },
+                        status=409,
+                    )
+
+            if self._active_requests > 0:
+                if drain:
+                    self._sleep_draining = True
+                    if self._drain_task is None or self._drain_task.done():
+                        self._drain_task = asyncio.create_task(self._drain_then_pause())
+                    return web.json_response(
+                        {
+                            "ok": True,
+                            "state": "draining",
+                            "draining": True,
+                            "active_requests": self._active_requests,
+                            "message": f"Draining {self._active_requests} active request(s) before pausing.",
+                        },
+                        status=202,
+                    )
+                if not force:
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error": "requests_inflight",
+                            "active_requests": self._active_requests,
+                            "message": f"{self._active_requests} request(s) still in flight.",
+                        },
+                        status=409,
+                    )
+
+            try:
+                updated = await self._pause_endpoint(ep_meta)
+            except Exception as e:
+                log.warning("sleep: failed to pause endpoint: %s", e)
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "paused": False,
+                        "endpoint_state": ep_state,
+                        "error": f"failed to pause endpoint: {e}",
+                    },
+                    status=502,
+                )
+
+            self._cancel_drain()
+            return web.json_response(
+                {
+                    "ok": True,
+                    "state": "paused",
+                    "endpoint_state": self._extract_endpoint_state(updated),
+                    "paused": True,
+                    "already_paused": False,
+                    "message": "endpoint paused ($0/hr GPU compute)",
+                },
+                status=200,
+            )
+
+    async def sleep_cancel(self, request):
+        if not self._authorized(request):
+            return web.json_response(_error_body(401, "unauthorized"), status=401)
+        cancelled = self._cancel_drain()
+        return web.json_response({"ok": True, "cancelled": cancelled, "draining": False})
+
     async def generate(self, request, route):
         if not self._authorized(request):
             return web.json_response(_error_body(401, "unauthorized"), status=401)
@@ -527,63 +714,80 @@ class Shim:
             )
 
         stream = bool(body.get("stream"))
+        client_app = (request.headers.get("X-Client-App") or "external").strip().lower() or "external"
+        if self._sleep_draining:
+            self._cancel_drain()
         self.stats["requests"] += 1
         t0 = time.time()
-        task = asyncio.create_task(self._dispatch(route, body, stream))
-
-        # Fast path: fail with a real status code if the error is immediate
-        # (bad API key, unknown endpoint) before committing a 200.
-        await asyncio.wait({task}, timeout=self.cfg.fast_fail_window)
-        if task.done() and task.exception() is not None:
-            return self._error_response(task.exception())
-
-        if not stream and not self.cfg.nonstream_keepalive:
-            try:
-                result = await task
-            except Exception as e:
-                return self._error_response(e)
-            self._ok(t0)
-            self._after_work()
-            return web.json_response(result["response"])
-
-        resp = web.StreamResponse(status=200, headers={
-            "Content-Type": "text/event-stream" if stream else "application/json",
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        })
-        await resp.prepare(request)
-        upstream = None
+        self._last_request_at = t0
+        self._last_request_client = client_app
+        self._client_last_seen[client_app] = t0
+        self._active_requests += 1
+        self._idle_event.clear()
         try:
-            while not task.done():
-                await asyncio.wait({task}, timeout=self.cfg.keepalive_interval)
-                if not task.done():
-                    await resp.write(b": waiting for a GPU worker\n\n" if stream else b" ")
-            try:
-                result = task.result()
-            except Exception as e:
-                await self._write_error(resp, e, stream)
-                return resp
-            wait_s = time.time() - t0
-            if stream:
-                upstream = result["response"]
-                async for event in upstream:
-                    await resp.write(b"data: " + json.dumps(event).encode() + b"\n\n")
-                await resp.write(b"data: [DONE]\n\n")
-            else:
-                await resp.write(json.dumps(result["response"]).encode())
-            self._ok(t0, wait_s)
-            self._after_work()
-            await resp.write_eof()
-        except (ConnectionResetError, asyncio.CancelledError):
-            log.info("client went away; cancelling request")
-            task.cancel()
-            if upstream is not None:
+            task = asyncio.create_task(self._dispatch(route, body, stream))
+
+            # Fast path: fail with a real status code if the error is immediate
+            # (bad API key, unknown endpoint) before committing a 200.
+            await asyncio.wait({task}, timeout=self.cfg.fast_fail_window)
+            if task.done() and task.exception() is not None:
+                return self._error_response(task.exception())
+
+            if not stream and not self.cfg.nonstream_keepalive:
                 try:
-                    await upstream.aclose()
-                except Exception:
-                    pass
-            raise
-        return resp
+                    result = await task
+                except Exception as e:
+                    return self._error_response(e)
+                self._ok(t0)
+                self._after_work()
+                return web.json_response(result["response"])
+
+            resp = web.StreamResponse(status=200, headers={
+                "Content-Type": "text/event-stream" if stream else "application/json",
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            })
+            await resp.prepare(request)
+            upstream = None
+            try:
+                while not task.done():
+                    await asyncio.wait({task}, timeout=self.cfg.keepalive_interval)
+                    if not task.done():
+                        await resp.write(b": waiting for a GPU worker\n\n" if stream else b" ")
+                try:
+                    result = task.result()
+                except Exception as e:
+                    await self._write_error(resp, e, stream)
+                    return resp
+                wait_s = time.time() - t0
+                if stream:
+                    upstream = result["response"]
+                    async for event in upstream:
+                        await resp.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+                    await resp.write(b"data: [DONE]\n\n")
+                else:
+                    await resp.write(json.dumps(result["response"]).encode())
+                self._ok(t0, wait_s)
+                self._after_work()
+                await resp.write_eof()
+            except (ConnectionResetError, asyncio.CancelledError):
+                log.info("client went away; cancelling request")
+                task.cancel()
+                if upstream is not None:
+                    try:
+                        await upstream.aclose()
+                    except Exception:
+                        pass
+                raise
+            return resp
+        finally:
+            done_at = time.time()
+            self._last_request_at = done_at
+            self._last_request_client = client_app
+            self._client_last_seen[client_app] = done_at
+            self._active_requests = max(0, self._active_requests - 1)
+            if self._active_requests == 0:
+                self._idle_event.set()
 
     def _ok(self, t0, wait_s=None):
         self.stats["last_ok_at"] = int(time.time())
@@ -619,6 +823,8 @@ def make_app(shim: Shim):
     app.router.add_get("/info", shim.info_page)
     app.router.add_get("/info.json", shim.info_json)
     app.router.add_post("/wake", shim.wake)
+    app.router.add_post("/sleep", shim.sleep)
+    app.router.add_post("/sleep/cancel", shim.sleep_cancel)
     # The same page and its calls under /v1 too, for a proxy or tunnel that
     # only passes /v1/* to the shim. The page's fetches are relative, so from
     # /v1/info they go to /v1/info.json and /v1/wake.
@@ -626,6 +832,8 @@ def make_app(shim: Shim):
     app.router.add_get("/v1/info.json", shim.info_json)
     app.router.add_get("/v1/status", shim.status)
     app.router.add_post("/v1/wake", shim.wake)
+    app.router.add_post("/v1/sleep", shim.sleep)
+    app.router.add_post("/v1/sleep/cancel", shim.sleep_cancel)
     app.router.add_post("/v1/chat/completions", lambda r: shim.generate(r, "/v1/chat/completions"))
     app.router.add_post("/v1/completions", lambda r: shim.generate(r, "/v1/completions"))
     app.router.add_post("/v1/embeddings", lambda r: shim.generate(r, "/v1/embeddings"))

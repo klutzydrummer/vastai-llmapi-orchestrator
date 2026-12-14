@@ -31,6 +31,7 @@ class Fake:
         self.costs = []              # cost of every /route/ call
         self.paths = []              # path of every request the worker got
         self.workers = []            # get_endpoint_workers answer
+        self.hold_event = None       # optional asyncio.Event to pause worker response in flight
 
     async def route(self, request):
         body = await request.json()
@@ -48,6 +49,8 @@ class Fake:
         payload = body["payload"]
         self.received.append(payload)
         self.paths.append(request.path)
+        if self.hold_event is not None:
+            await self.hold_event.wait()
         if self.worker_status != 200:
             return web.json_response({"error": {"message": "worker exploded"}}, status=self.worker_status)
         if request.path == "/orch/info":
@@ -448,6 +451,124 @@ async def main():
             w = await r.json()
         assert w["ok"] is False and "resume" in w["error"].lower(), w
     ok("POST /wake returns 502 when Vast resume fails")
+    await runner.cleanup()
+
+    # Activity tracking, external client cooldown, draining, and POST /sleep
+    sleep_vast = FakeVast(state="active")
+    fake.workers = [{"id": 7, "status": "idle"}]
+    fake.ready_at = 0.0
+    fake.hold_event = None
+    s, runner = await make_shim(vast_client=sleep_vast, endpoint_state_ttl=0.01, external_client_cooldown=300.0)
+    async with ClientSession() as http:
+        # 1. External client (no X-Client-App header -> "external") + limelight client tracked independently
+        async with http.post(base + "/v1/chat/completions", json={"messages": [{"role": "user", "content": "st"}]}) as r:
+            assert r.status == 200
+            await r.read()
+        async with http.post(
+            base + "/v1/chat/completions",
+            headers={"X-Client-App": "limelight"},
+            json={"messages": [{"role": "user", "content": "ll"}]},
+        ) as r:
+            assert r.status == 200
+            await r.read()
+        async with http.get(base + "/status") as r:
+            st = await r.json()
+        assert st["active_requests"] == 0 and st["draining"] is False, st
+        assert st["last_request_client"] == "limelight", st
+        assert "external" in st["recent_clients"] and "limelight" in st["recent_clients"], st
+        ok("request tracking records recent_clients for both external and limelight")
+
+        # 2. Non-forced sleep from limelight blocked with 409 because external client was active within cooldown
+        async with http.post(base + "/sleep", json={"client_app": "limelight"}) as r:
+            assert r.status == 409, r.status
+            err = await r.json()
+        assert err["error"] == "external_client_active" and err["clients"][0]["client"] == "external", err
+        assert sleep_vast.state == "active"
+        ok("POST /sleep returns 409 when external client is within cooldown")
+
+        # 3. Forced sleep succeeds and pauses endpoint preserving limits
+        async with http.post(base + "/sleep", json={"client_app": "limelight", "force": True}) as r:
+            assert r.status == 200, r.status
+            res = await r.json()
+        assert res["ok"] is True and res["state"] == "paused" and res["already_paused"] is False, res
+        assert sleep_vast.state == "stopped" and sleep_vast.updates[-1][1]["max_workers"] == 1
+        # Idempotent when already paused
+        async with http.post(base + "/sleep", json={"client_app": "limelight"}) as r:
+            assert r.status == 200
+            res = await r.json()
+        assert res["already_paused"] is True and res["state"] == "paused", res
+        ok("POST /sleep pauses endpoint preserving limits and is idempotent")
+
+        # 4. Resume, then verify drain waits for in-flight request before pausing
+        sleep_vast.state = "active"
+        s._ep_meta = None
+        s._client_last_seen.pop("external", None)
+        gate = asyncio.Event()
+        fake.hold_event = gate
+
+        async def _inflight():
+            async with http.post(
+                base + "/v1/chat/completions",
+                headers={"X-Client-App": "limelight"},
+                json={"messages": [{"role": "user", "content": "slow"}]},
+            ) as resp:
+                return resp.status, await resp.read()
+
+        req_task = asyncio.create_task(_inflight())
+        for _ in range(40):
+            if s._active_requests == 1:
+                break
+            await asyncio.sleep(0.05)
+        assert s._active_requests == 1, s._active_requests
+
+        # drain=False & force=False rejects with 409 requests_inflight
+        async with http.post(base + "/sleep", json={"client_app": "limelight", "drain": False}) as r:
+            assert r.status == 409, r.status
+            err = await r.json()
+        assert err["error"] == "requests_inflight" and err["active_requests"] == 1, err
+
+        # drain=True returns 202 draining and pauses once request finishes
+        async with http.post(base + "/sleep", json={"client_app": "limelight", "drain": True}) as r:
+            assert r.status == 202, r.status
+            res = await r.json()
+        assert res["state"] == "draining" and res["active_requests"] == 1, res
+        async with http.get(base + "/status") as r:
+            st = await r.json()
+        assert st["state"] == "draining" and st["draining"] is True and st["active_requests"] == 1, st
+
+        # Release the in-flight request -> drain completes -> endpoint pauses
+        gate.set()
+        status_code, _ = await req_task
+        assert status_code == 200
+        for _ in range(40):
+            if sleep_vast.state == "stopped":
+                break
+            await asyncio.sleep(0.05)
+        assert sleep_vast.state == "stopped" and s._sleep_draining is False, (sleep_vast.state, s._sleep_draining)
+        ok("POST /sleep drains in-flight request before pausing endpoint")
+
+        # 5. POST /sleep/cancel aborts a pending drain cleanly
+        sleep_vast.state = "active"
+        s._ep_meta = None
+        gate2 = asyncio.Event()
+        fake.hold_event = gate2
+        req_task2 = asyncio.create_task(_inflight())
+        for _ in range(40):
+            if s._active_requests == 1:
+                break
+            await asyncio.sleep(0.05)
+        async with http.post(base + "/sleep", json={"client_app": "limelight", "drain": True}) as r:
+            assert r.status == 202
+        async with http.post(base + "/sleep/cancel") as r:
+            assert r.status == 200
+            cres = await r.json()
+        assert cres["cancelled"] is True and cres["draining"] is False, cres
+        gate2.set()
+        await req_task2
+        await asyncio.sleep(0.15)
+        assert sleep_vast.state == "active", sleep_vast.state
+        fake.hold_event = None
+        ok("POST /sleep/cancel aborts drain and keeps endpoint active")
     await runner.cleanup()
 
     await frunner.cleanup()
