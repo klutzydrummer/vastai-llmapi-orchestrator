@@ -130,12 +130,15 @@ FAKE_STRATA_SERVER_SCRIPT = """#!/usr/bin/env python3
 import argparse, http.server, json, os, sys
 
 ap = argparse.ArgumentParser()
+ap.add_argument("--engine", required=True)
 ap.add_argument("--config", required=True)
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--port", type=int, required=True)
 ap.add_argument("--no-api-key", action="store_true")
 ap.add_argument("--ready-file", default="")
 a = ap.parse_args()
+if a.engine != "strata":
+    sys.exit(f"expected --engine strata, got {a.engine!r}")
 
 with open(a.config) as f:
     cfg = json.load(f)
@@ -263,7 +266,11 @@ esac
 """)
         os.chmod(fake_smi, 0o755)
 
-        fake_q4 = os.path.join(bin_dir, "strata-q4-lite")
+        # Place fake strata-q4-lite at depth 5 (matching /opt/strata/components/shapes/q4_lite/engine/<ver>/strata-q4-lite)
+        components_dir = os.path.join(tmp, "components")
+        q4_dir = os.path.join(components_dir, "shapes", "q4_lite", "engine", "0.1.77-linux-x86_64-cuda-cuda13")
+        os.makedirs(q4_dir)
+        fake_q4 = os.path.join(q4_dir, "strata-q4-lite")
         with open(fake_q4, "w") as f:
             f.write("#!/usr/bin/env bash\nexit 0\n")
         os.chmod(fake_q4, 0o755)
@@ -301,7 +308,7 @@ esac
             "STRATA_ALIASES": "default",
             "MIN_VRAM_GB": "22",
             "STRATA_MIN_RAM_GB": "1",
-            "STRATA_ENGINE_BIN": fake_q4,
+            "STRATA_COMPONENTS_DIR": components_dir,
             "STRATA_SERVER_CMD": f"{sys.executable} {fake_srv}",
             "LOAD_TIMEOUT": "30",
         })

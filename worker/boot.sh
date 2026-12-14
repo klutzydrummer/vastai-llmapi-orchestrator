@@ -335,11 +335,12 @@ fi
 phase "checking GPU and driver"
 if [ "$ENGINE" = "strata" ]; then
     if [ -z "$STRATA_ENGINE_BIN" ]; then
-        STRATA_ENGINE_BIN=$(find "$STRATA_COMPONENTS_DIR" -maxdepth 4 -type f -name 'strata-q4-lite' -perm -111 2>/dev/null | head -n 1 || true)
+        STRATA_ENGINE_BIN=$(find "$STRATA_COMPONENTS_DIR" -maxdepth 6 -type f -name 'strata-q4-lite' -perm -111 2>/dev/null | head -n 1 || true)
         [ -n "$STRATA_ENGINE_BIN" ] || STRATA_ENGINE_BIN=$(command -v strata-q4-lite 2>/dev/null || true)
     fi
     [ -n "$STRATA_ENGINE_BIN" ] && [ -x "$STRATA_ENGINE_BIN" ] \
         || fatal "strata-q4-lite not found under $STRATA_COMPONENTS_DIR or PATH (wrong image?)"
+    export STRATA_ENGINE_BIN
     log "strata engine: $STRATA_ENGINE_BIN"
     if [ -r /proc/meminfo ]; then
         ram_mb=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
@@ -515,6 +516,20 @@ fi
 chat_port="$CHAT_PORT"
 if [ "$ENGINE" = "strata" ]; then
     [ -s "${STRATA_PLE_PATH:-}" ] || fatal "ENGINE=strata requires STRATA_PLE_PATH (set STRATA_PLE_FILE)"
+    if [ -n "${STRATA_TOKENIZER_DIR:-}" ] && [ ! -f "$STRATA_TOKENIZER_DIR/vocab.json" ] && [ -f "$STRATA_TOKENIZER_DIR/tokenizer.json" ] && [ -x "$STRATA_PYTHON" ]; then
+        tok_out="$ORCH_DIR/strata-pack"
+        log "converting HF tokenizer $STRATA_TOKENIZER_DIR -> $tok_out/tokenizer"
+        PYTHONPATH="$STRATA_TERMINAL_DIR:$STRATA_TERMINAL_DIR/tools${PYTHONPATH:+:$PYTHONPATH}" \
+            "$STRATA_PYTHON" -c 'import sys, strata_tokenizer; strata_tokenizer.extract_hf(sys.argv[1], sys.argv[2], pre="qwen35")' \
+            "$STRATA_TOKENIZER_DIR" "$tok_out" \
+            || fatal "failed to convert HF tokenizer at $STRATA_TOKENIZER_DIR"
+        [ -f "$tok_out/tokenizer/vocab.json" ] \
+            || fatal "converted tokenizer missing vocab.json at $tok_out/tokenizer"
+        STRATA_TOKENIZER_DIR="$tok_out/tokenizer"
+    fi
+    export STRATA_ENGINE_BIN STRATA_KV STRATA_CTX STRATA_PARALLEL STRATA_SPEC \
+        STRATA_PLE_IO STRATA_EXTRA_ARGS SERVED_MODEL_NAME STRATA_ALIASES \
+        LLAMA_HOST STRATA_ROUTE_TAIL_SKIP STRATA_TOKENIZER_DIR STRATA_REASONING_EFFORT
     runconfig="$ORCH_DIR/strata-runconfig.json"
     ready_file="$ORCH_DIR/strata.ready"
     rm -f "$ready_file"
@@ -586,13 +601,13 @@ PY
     used0=$(gpu_used)
     if [ -n "$STRATA_SERVER_CMD" ]; then
         read -r -a srv_cmd <<<"$STRATA_SERVER_CMD"
-        log "launching strata server (override): ${srv_cmd[*]} --config $runconfig --host $LLAMA_HOST --port $chat_port --no-api-key --ready-file $ready_file"
-        "${srv_cmd[@]}" --config "$runconfig" --host "$LLAMA_HOST" --port "$chat_port" --no-api-key --ready-file "$ready_file" > >(serve_log chat) 2>&1 &
+        log "launching strata server (override): ${srv_cmd[*]} --engine strata --config $runconfig --host $LLAMA_HOST --port $chat_port --no-api-key --ready-file $ready_file"
+        "${srv_cmd[@]}" --engine strata --config "$runconfig" --host "$LLAMA_HOST" --port "$chat_port" --no-api-key --ready-file "$ready_file" > >(serve_log chat) 2>&1 &
     else
         [ -x "$STRATA_PYTHON" ] || fatal "strata bundled python not found at $STRATA_PYTHON (wrong image?)"
-        log "launching strata server: $STRATA_PYTHON -m serve.server --config $runconfig --host $LLAMA_HOST --port $chat_port --no-api-key"
-        PYTHONPATH="$STRATA_TERMINAL_DIR${PYTHONPATH:+:$PYTHONPATH}" "$STRATA_PYTHON" -m serve.server \
-            --config "$runconfig" --host "$LLAMA_HOST" --port "$chat_port" --no-api-key --ready-file "$ready_file" > >(serve_log chat) 2>&1 &
+        log "launching strata server: $STRATA_PYTHON -m serve.server --engine strata --config $runconfig --host $LLAMA_HOST --port $chat_port --no-api-key"
+        PYTHONPATH="$STRATA_TERMINAL_DIR:$STRATA_TERMINAL_DIR/tools${PYTHONPATH:+:$PYTHONPATH}" "$STRATA_PYTHON" -m serve.server \
+            --engine strata --config "$runconfig" --host "$LLAMA_HOST" --port "$chat_port" --no-api-key --ready-file "$ready_file" > >(serve_log chat) 2>&1 &
     fi
     LLAMA_PID=$!
     wait_healthy "http://$LLAMA_HOST:$chat_port/health" "strata server" "$LLAMA_PID" chat
