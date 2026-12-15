@@ -47,6 +47,11 @@ from dataclasses import asdict, dataclass
 
 from aiohttp import web
 
+try:
+    from budget import SpendTracker
+except ImportError:
+    from .budget import SpendTracker
+
 log = logging.getLogger("shim")
 
 
@@ -96,6 +101,13 @@ class Config:
     workers_cache_ttl: float = 0.0    # cache get_endpoint_workers lookups (default 6s in from_env)
     boot_log_ttl: float = 12.0        # cache live Vast boot-log scraping while a worker is loading
     external_client_cooldown: float = 300.0  # block non-forced sleep if another client used shim recently
+    budget_state_path: str = ""       # persisted LLM spend ledger + runtime cap overrides; "" = memory only
+    session_cap_usd: float = 2.0      # default per-session USD spend cap
+    daily_budget_usd: float = 5.0     # default UTC daily USD spend cap
+    max_session_cap_usd: float = 10.0 # hard upper safety ceiling for UI/runtime session cap
+    max_daily_budget_usd: float = 25.0 # hard upper safety ceiling for UI/runtime daily budget
+    budget_poll_seconds: float = 30.0 # background spend monitor interval (0 = disabled)
+    default_worker_dph: float = 0.45  # fallback $/hr if Vast omits worker dph_total
 
     @classmethod
     def from_env(cls):
@@ -103,6 +115,15 @@ class Config:
         name = os.environ.get("ENDPOINT_NAME", "").strip()
         if not key or not name:
             raise SystemExit("VAST_API_KEY and ENDPOINT_NAME must be set")
+        info_cache = os.environ.get(
+            "INFO_CACHE",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), ".info-cache.json"),
+        )
+        default_budget_path = (
+            "/data/llm-budget.json"
+            if os.path.isdir("/data")
+            else os.path.join(os.path.dirname(os.path.abspath(info_cache)), ".llm-budget.json")
+        )
         return cls(
             vast_api_key=key,
             endpoint_name=name,
@@ -117,14 +138,20 @@ class Config:
             default_cost=int(os.environ.get("DEFAULT_COST", str(DEFAULT_COST))),
             nonstream_keepalive=_env_bool("NONSTREAM_KEEPALIVE", True),
             max_retries=int(os.environ.get("MAX_RETRIES", "3")),
-            info_cache=os.environ.get("INFO_CACHE", os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                                   ".info-cache.json")),
+            info_cache=info_cache,
             info_timeout=float(os.environ.get("INFO_TIMEOUT", "20")),
             info_min_interval=float(os.environ.get("INFO_MIN_INTERVAL", "30")),
             endpoint_state_ttl=float(os.environ.get("ENDPOINT_STATE_TTL", "5")),
             workers_cache_ttl=float(os.environ.get("WORKERS_CACHE_TTL", "6")),
             boot_log_ttl=float(os.environ.get("BOOT_LOG_TTL", "12")),
             external_client_cooldown=float(os.environ.get("EXTERNAL_CLIENT_COOLDOWN_SECONDS", "300")),
+            budget_state_path=os.environ.get("BUDGET_STATE_PATH", default_budget_path).strip(),
+            session_cap_usd=float(os.environ.get("SESSION_CAP_USD", "2.00")),
+            daily_budget_usd=float(os.environ.get("DAILY_BUDGET_USD", "5.00")),
+            max_session_cap_usd=float(os.environ.get("MAX_SESSION_CAP_USD", "10.00")),
+            max_daily_budget_usd=float(os.environ.get("MAX_DAILY_BUDGET_USD", "25.00")),
+            budget_poll_seconds=float(os.environ.get("BUDGET_POLL_SECONDS", "30")),
+            default_worker_dph=float(os.environ.get("DEFAULT_WORKER_DPH_USD", "0.45")),
         )
 
 
@@ -387,6 +414,18 @@ class Shim:
         self._sleep_lock = asyncio.Lock()
         self._sleep_draining = False
         self._drain_task = None
+        self.budget = SpendTracker(
+            state_path=cfg.budget_state_path,
+            default_session_cap_usd=cfg.session_cap_usd,
+            default_daily_budget_usd=cfg.daily_budget_usd,
+            max_session_cap_usd=cfg.max_session_cap_usd,
+            max_daily_budget_usd=cfg.max_daily_budget_usd,
+            default_worker_dph=cfg.default_worker_dph,
+            max_sample_gap_s=max(180.0, float(cfg.budget_poll_seconds) * 4.0),
+        )
+        self._worker_meta_cache = {}
+        self._budget_task = None
+        self._budget_enforce_lock = asyncio.Lock()
         self.stats = {"requests": 0, "errors": 0, "last_wait_s": None, "last_ok_at": None}
         self._info, self._info_at, self._info_lock = None, 0.0, asyncio.Lock()
         self._info_tried, self._info_error = 0.0, None
@@ -406,9 +445,18 @@ class Shim:
             if self._vast is None:
                 from vastai import VastAI
                 self._vast = VastAI(api_key=self.cfg.vast_api_key)
+        if self.cfg.budget_poll_seconds > 0 and (self._budget_task is None or self._budget_task.done()):
+            self._budget_task = asyncio.create_task(self._budget_monitor_loop())
 
     async def stop(self, app):
         self._cancel_drain()
+        if self._budget_task is not None and not self._budget_task.done():
+            self._budget_task.cancel()
+            try:
+                await self._budget_task
+            except asyncio.CancelledError:
+                pass
+        self._budget_task = None
         if self.client is not None:
             try:
                 await self.client.close()
@@ -721,6 +769,150 @@ class Shim:
                 log.debug("boot log scrape failed for worker %s: %s", wid, e)
                 return self._boot_cache or parse_boot_logs("", worker_id=wid, worker_status=wstatus)
 
+    def _extract_billable_workers(self, workers, boot=None):
+        now = time.time()
+        boot_wid = boot.get("worker_id") if isinstance(boot, dict) else None
+        boot_dph = boot.get("dph_total") if isinstance(boot, dict) else None
+        boot_gpu = boot.get("gpu_name") if isinstance(boot, dict) else None
+        if boot_wid is not None and (boot_dph is not None or boot_gpu):
+            self._worker_meta_cache[str(boot_wid)] = (now, boot_dph, boot_gpu)
+        out = []
+        for w in workers or []:
+            if self._worker_sleeping(w):
+                continue
+            wid = w.get("id") if isinstance(w, dict) else getattr(w, "id", None)
+            dph = (
+                (w.get("dph_total") if isinstance(w, dict) else getattr(w, "dph_total", None))
+                or (w.get("dph") if isinstance(w, dict) else getattr(w, "dph", None))
+            )
+            gpu = w.get("gpu_name") if isinstance(w, dict) else getattr(w, "gpu_name", None)
+            if wid is not None:
+                cached = self._worker_meta_cache.get(str(wid))
+                if dph is None and cached and (now - cached[0]) < 300.0:
+                    dph = cached[1]
+                if not gpu and cached and (now - cached[0]) < 300.0:
+                    gpu = cached[2]
+                if dph is not None or gpu:
+                    self._worker_meta_cache[str(wid)] = (now, dph, gpu)
+            out.append({"id": wid, "dph": dph, "gpu_name": gpu})
+        return out
+
+    async def _enrich_worker_rates(self, billable_workers):
+        if self._vast is None:
+            return
+        show_fn = getattr(self._vast, "show_instance", None)
+        if not callable(show_fn):
+            return
+        now = time.time()
+        for entry in billable_workers:
+            wid = entry.get("id")
+            if wid is None or entry.get("dph") is not None:
+                continue
+            cached = self._worker_meta_cache.get(str(wid))
+            if cached and (now - cached[0]) < 120.0:
+                entry["dph"] = cached[1]
+                entry["gpu_name"] = entry.get("gpu_name") or cached[2]
+                continue
+            try:
+                inst = await asyncio.to_thread(show_fn, id=int(wid))
+                row = inst.get("instances") if isinstance(inst, dict) and isinstance(inst.get("instances"), dict) else inst
+                if isinstance(row, dict):
+                    dph = row.get("dph_total")
+                    gpu = row.get("gpu_name")
+                    self._worker_meta_cache[str(wid)] = (time.time(), dph, gpu)
+                    if dph is not None:
+                        entry["dph"] = dph
+                    if gpu:
+                        entry["gpu_name"] = gpu
+            except Exception:
+                self._worker_meta_cache[str(wid)] = (time.time(), None, entry.get("gpu_name"))
+
+    async def _enforce_budget_cap(self, reason: str):
+        async with self._budget_enforce_lock:
+            log.warning("LLM spend cap reached (%s): pausing endpoint", reason)
+            self.budget.mark_paused_for_cap(reason)
+            async with self._sleep_lock:
+                ep_meta = await self._get_endpoint_meta(force=True)
+                if ep_meta is None:
+                    return
+                if self._is_paused_state(self._extract_endpoint_state(ep_meta)):
+                    self._cancel_drain()
+                    return
+                if self._active_requests > 0:
+                    self._sleep_draining = True
+                    if self._drain_task is None or self._drain_task.done():
+                        self._drain_task = asyncio.create_task(self._drain_then_pause())
+                    return
+                try:
+                    await self._pause_endpoint(ep_meta)
+                    self._cancel_drain()
+                except Exception as e:
+                    log.warning("budget auto-pause failed (%s): %s", reason, e)
+
+    async def _budget_monitor_loop(self):
+        interval = max(5.0, float(self.cfg.budget_poll_seconds))
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                if self.client is None:
+                    continue
+                ep_meta = await self._get_endpoint_meta()
+                ep_state = self._extract_endpoint_state(ep_meta)
+                paused = self._is_paused_state(ep_state)
+                if paused:
+                    self.budget.sample([], paused=True)
+                    continue
+                workers, _, _ = await self._get_endpoint_workers()
+                billable = self._extract_billable_workers(workers, boot=self._boot_cache)
+                if billable:
+                    await self._enrich_worker_rates(billable)
+                breach = self.budget.sample(billable, paused=False)
+                if breach:
+                    await self._enforce_budget_cap(breach)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.debug("budget monitor tick error: %s", e)
+
+    def _sample_budget_now(self, workers, paused: bool, boot=None):
+        billable = self._extract_billable_workers(workers, boot=boot)
+        breach = self.budget.sample(billable, paused=paused)
+        if breach and not paused and self._vast is not None:
+            asyncio.create_task(self._enforce_budget_cap(breach))
+        return self.budget.snapshot()
+
+    async def budget_get(self, request):
+        if not self._authorized(request):
+            return web.json_response(_error_body(401, "unauthorized"), status=401)
+        return web.json_response({"ok": True, "budget": self.budget.snapshot()})
+
+    async def budget_update(self, request):
+        if not self._authorized(request):
+            return web.json_response(_error_body(401, "unauthorized"), status=401)
+        try:
+            body = await request.json()
+            assert isinstance(body, dict)
+        except Exception:
+            return web.json_response(_error_body(400, "body must be a JSON object"), status=400)
+        allowed = {"sessionCapUsd", "dailyBudgetUsd", "reset"}
+        if set(body) - allowed:
+            return web.json_response(_error_body(400, "unexpected fields in budget update"), status=400)
+        reset = body.get("reset", False)
+        if not isinstance(reset, bool):
+            return web.json_response(_error_body(400, "reset must be a boolean"), status=400)
+        try:
+            snap, breach = self.budget.update_caps(
+                session_cap_usd=body.get("sessionCapUsd"),
+                daily_budget_usd=body.get("dailyBudgetUsd"),
+                reset=reset,
+            )
+        except ValueError as e:
+            return web.json_response(_error_body(400, str(e)), status=400)
+        if breach and self._vast is not None:
+            asyncio.create_task(self._enforce_budget_cap(breach))
+            snap = self.budget.snapshot()
+        return web.json_response({"ok": True, "budget": snap})
+
     async def status(self, request):
         if not self._authorized(request):
             return web.json_response(_error_body(401, "unauthorized"), status=401)
@@ -744,6 +936,7 @@ class Shim:
         boot = await self._get_boot_progress(workers)
         if boot is not None:
             out["boot"] = boot
+        out["budget"] = self._sample_budget_now(workers, paused=paused, boot=boot)
         wake_inflight = self._wake_inflight
         out["wake_inflight"] = wake_inflight
         if self._wake_error:
@@ -808,6 +1001,7 @@ class Shim:
         boot = await self._get_boot_progress(workers)
         if boot is not None:
             out["boot"] = boot
+        out["budget"] = self._sample_budget_now(workers, paused=paused, boot=boot)
         wake_inflight = self._wake_inflight
         out["wake_inflight"] = wake_inflight
         if self._wake_error:
@@ -863,6 +1057,18 @@ class Shim:
         if not self._authorized(request):
             return web.json_response(_error_body(401, "unauthorized"), status=401)
 
+        if self.budget.is_daily_exhausted():
+            snap = self.budget.snapshot()
+            msg = (
+                f"Daily LLM spend cap (${snap['dailySpentUsd']:.2f} / ${snap['dailyBudgetUsd']:.2f}) reached. "
+                "Raise the LLM Daily Budget in Limelight Compute & Settings or wait until UTC midnight."
+            )
+            return web.json_response(
+                {"ok": False, "error": "daily_budget_exhausted", "message": msg, "budget": snap},
+                status=503,
+            )
+
+        self.budget.clear_session_cap_reason()
         self._cancel_drain()
         resumed = False
         async with self._wake_lock:
@@ -1052,6 +1258,19 @@ class Shim:
         else:
             body["model"] = self.cfg.served_model_name
 
+        if self.budget.is_daily_exhausted():
+            self.stats["errors"] += 1
+            snap = self.budget.snapshot()
+            return web.json_response(
+                _error_body(
+                    503,
+                    f"Daily LLM spend cap (${snap['dailySpentUsd']:.2f} / ${snap['dailyBudgetUsd']:.2f}) reached. "
+                    "Raise the LLM Daily Budget in Limelight Compute & Settings or wait until UTC midnight.",
+                    code="daily_budget_exhausted",
+                ),
+                status=503,
+            )
+
         ep_meta = await self._get_endpoint_meta()
         ep_state = self._extract_endpoint_state(ep_meta)
         if self._is_paused_state(ep_state):
@@ -1184,6 +1403,9 @@ def make_app(shim: Shim):
     app.router.add_get("/", shim.info_page)
     app.router.add_get("/info", shim.info_page)
     app.router.add_get("/info.json", shim.info_json)
+    app.router.add_get("/budget", shim.budget_get)
+    app.router.add_patch("/budget", shim.budget_update)
+    app.router.add_put("/budget", shim.budget_update)
     app.router.add_post("/wake", shim.wake)
     app.router.add_post("/sleep", shim.sleep)
     app.router.add_post("/sleep/cancel", shim.sleep_cancel)
@@ -1193,6 +1415,9 @@ def make_app(shim: Shim):
     app.router.add_get("/v1/info", shim.info_page)
     app.router.add_get("/v1/info.json", shim.info_json)
     app.router.add_get("/v1/status", shim.status)
+    app.router.add_get("/v1/budget", shim.budget_get)
+    app.router.add_patch("/v1/budget", shim.budget_update)
+    app.router.add_put("/v1/budget", shim.budget_update)
     app.router.add_post("/v1/wake", shim.wake)
     app.router.add_post("/v1/sleep", shim.sleep)
     app.router.add_post("/v1/sleep/cancel", shim.sleep_cancel)
