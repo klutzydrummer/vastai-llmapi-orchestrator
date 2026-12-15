@@ -41,6 +41,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import asdict, dataclass
 
@@ -92,6 +93,8 @@ class Config:
     info_timeout: float = 20.0        # how long an /orch/info refresh waits on the running worker
     info_min_interval: float = 30.0   # at most one /orch/info refresh per this many seconds
     endpoint_state_ttl: float = 5.0   # cache Vast endpoint_state lookups for this many seconds
+    workers_cache_ttl: float = 0.0    # cache get_endpoint_workers lookups (default 6s in from_env)
+    boot_log_ttl: float = 12.0        # cache live Vast boot-log scraping while a worker is loading
     external_client_cooldown: float = 300.0  # block non-forced sleep if another client used shim recently
 
     @classmethod
@@ -119,6 +122,8 @@ class Config:
             info_timeout=float(os.environ.get("INFO_TIMEOUT", "20")),
             info_min_interval=float(os.environ.get("INFO_MIN_INTERVAL", "30")),
             endpoint_state_ttl=float(os.environ.get("ENDPOINT_STATE_TTL", "5")),
+            workers_cache_ttl=float(os.environ.get("WORKERS_CACHE_TTL", "6")),
+            boot_log_ttl=float(os.environ.get("BOOT_LOG_TTL", "12")),
             external_client_cooldown=float(os.environ.get("EXTERNAL_CLIENT_COOLDOWN_SECONDS", "300")),
         )
 
@@ -132,6 +137,225 @@ class UpstreamError(Exception):
 
 def _error_body(status, message, code=None):
     return {"error": {"message": message, "type": "orchestrator_error", "code": code or status}}
+
+
+_RE_TOTAL_GIB = re.compile(r"\[fetch\]\s+([0-9]+(?:\.[0-9]+)?)\s+GiB to download")
+_RE_FILE_ANNOUNCE = re.compile(r"\[fetch\]\s+\S+:(\S+)\s+[—-]\s+([0-9]+(?:\.[0-9]+)?)\s+GiB")
+_RE_FILE_PROGRESS = re.compile(
+    r"\[fetch\]\s+([^:\s]+):\s+([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)\s+GiB\s+\((\d+)%\),\s+([0-9]+(?:\.[0-9]+)?)\s+MB/s,\s+~(\d+)\s+min left"
+)
+_RE_FILE_DONE = re.compile(
+    r"\[fetch\]\s+([^:\s]+):\s+downloaded in\s+\d+s\s+\(([0-9]+(?:\.[0-9]+)?)\s+MB/s\)"
+)
+_RE_FILE_HASHING = re.compile(r"\[fetch\]\s+hashing\s+([^\s(]+)\s+\(([0-9]+(?:\.[0-9]+)?)\s+GiB\)")
+_RE_FILE_VERIFIED = re.compile(r"\[fetch\]\s+([^:\s]+):\s+(?:verified|already verified, skipping)")
+
+_PHASE_LABELS = {
+    "creating": "Allocating Vast.ai GPU",
+    "pulling_image": "Pulling container image",
+    "installing": "Preparing worker environment",
+    "downloading": "Downloading model weights",
+    "hashing": "Verifying downloaded weights",
+    "loading_model": "Loading model into VRAM",
+    "smoke_test": "Running worker self-test",
+    "ready": "Worker ready",
+    "fatal": "Worker boot failed",
+    "starting": "Starting GPU worker",
+}
+
+
+def _log_text(out):
+    if isinstance(out, str):
+        return out
+    if isinstance(out, dict):
+        return str(out.get("msg") or out.get("error") or json.dumps(out))
+    return "" if out is None else str(out)
+
+
+def parse_boot_logs(
+    text,
+    status_msg=None,
+    worker_id=None,
+    worker_status=None,
+    gpu_name=None,
+    dph_total=None,
+):
+    """Parse Vast worker boot/fetch logs into structured progress for /info.json."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    ws = str(worker_status or "").lower()
+    phase = "creating" if ws in ("creating", "created", "pending") else "starting"
+    if status_msg and any(tok in status_msg for tok in ("extracting", "Download", "Verifying", "Get:", "Pulling", "#")):
+        phase = "pulling_image"
+
+    total_gib = None
+    file_sizes = {}
+    verified_files = set()
+    current_file = None
+    file_done_gib = None
+    file_total_gib = None
+    file_pct = None
+    speed_mb_s = None
+    eta_min = None
+    fatal_error = None
+    restarts = 0
+    all_verified = False
+    recent_logs = []
+
+    for ln in lines:
+        if any(tag in ln for tag in ("[boot]", "[fetch]", "[chat]", "[smoke]", "[router]", "ORCH_FATAL", "ORCH_READY")):
+            recent_logs.append(ln[-240:])
+
+        if "[boot] boot start" in ln:
+            restarts += 1
+            phase = "installing"
+            total_gib = None
+            file_sizes = {}
+            verified_files = set()
+            current_file = None
+            file_done_gib = None
+            file_total_gib = None
+            file_pct = None
+            speed_mb_s = None
+            eta_min = None
+            all_verified = False
+            continue
+
+        if "ORCH_FATAL" in ln:
+            idx = ln.find("ORCH_FATAL")
+            fatal_error = ln[idx:][:240]
+            phase = "fatal"
+            continue
+
+        if "ORCH_READY" in ln:
+            phase = "ready"
+            continue
+
+        if "[boot] installing:" in ln or "[boot] cloning " in ln or "[boot] starting pyworker" in ln:
+            phase = "installing"
+            continue
+
+        if "[boot] downloading and verifying weights" in ln:
+            phase = "downloading"
+            continue
+
+        m = _RE_TOTAL_GIB.search(ln)
+        if m:
+            total_gib = float(m.group(1))
+            phase = "downloading"
+            continue
+
+        m = _RE_FILE_ANNOUNCE.search(ln)
+        if m:
+            fname = os.path.basename(m.group(1))
+            fsize = float(m.group(2))
+            file_sizes[fname] = fsize
+            current_file = fname
+            file_total_gib = fsize
+            file_done_gib = 0.0
+            file_pct = 0
+            phase = "downloading"
+            continue
+
+        m = _RE_FILE_PROGRESS.search(ln)
+        if m:
+            fname = os.path.basename(m.group(1))
+            current_file = fname
+            file_done_gib = float(m.group(2))
+            file_total_gib = float(m.group(3))
+            file_sizes[fname] = file_total_gib
+            file_pct = int(m.group(4))
+            speed_mb_s = float(m.group(5))
+            eta_min = int(m.group(6))
+            phase = "downloading"
+            continue
+
+        m = _RE_FILE_DONE.search(ln)
+        if m:
+            fname = os.path.basename(m.group(1))
+            current_file = fname
+            speed_mb_s = float(m.group(2))
+            if fname in file_sizes:
+                file_done_gib = file_sizes[fname]
+                file_total_gib = file_sizes[fname]
+            file_pct = 100
+            continue
+
+        m = _RE_FILE_HASHING.search(ln)
+        if m:
+            fname = os.path.basename(m.group(1))
+            fsize = float(m.group(2))
+            current_file = fname
+            file_sizes[fname] = fsize
+            file_done_gib = fsize
+            file_total_gib = fsize
+            file_pct = 100
+            phase = "hashing"
+            continue
+
+        m = _RE_FILE_VERIFIED.search(ln)
+        if m:
+            fname = os.path.basename(m.group(1))
+            verified_files.add(fname)
+            if current_file == fname and fname in file_sizes:
+                file_done_gib = file_sizes[fname]
+                file_total_gib = file_sizes[fname]
+                file_pct = 100
+            continue
+
+        if "[fetch] all files present and verified" in ln:
+            all_verified = True
+            phase = "loading_model"
+            continue
+
+        if "[boot] loading the model" in ln or "[chat] loading the model" in ln or "[boot] launching strata" in ln:
+            phase = "loading_model"
+            continue
+
+        if "[boot] smoke test" in ln or "[smoke]" in ln:
+            phase = "smoke_test"
+            continue
+
+    verified_gib = sum(file_sizes.get(f, 0.0) for f in verified_files)
+    in_flight_gib = 0.0
+    if current_file and current_file not in verified_files and file_done_gib is not None:
+        in_flight_gib = file_done_gib
+    denom_gib = total_gib if (total_gib and total_gib > 0) else (sum(file_sizes.values()) or None)
+    overall_pct = None
+    if all_verified:
+        overall_pct = 100
+    elif denom_gib and denom_gib > 0:
+        overall_pct = min(100, max(0, int(round(100.0 * (verified_gib + in_flight_gib) / denom_gib))))
+
+    download = None
+    if denom_gib or current_file or verified_files:
+        download = {
+            "total_gib": round(denom_gib, 2) if denom_gib is not None else None,
+            "completed_gib": round(min(denom_gib, verified_gib + in_flight_gib) if denom_gib else (verified_gib + in_flight_gib), 2),
+            "overall_pct": overall_pct,
+            "current_file": current_file,
+            "file_done_gib": round(file_done_gib, 2) if file_done_gib is not None else None,
+            "file_total_gib": round(file_total_gib, 2) if file_total_gib is not None else None,
+            "file_pct": file_pct,
+            "speed_mb_s": round(speed_mb_s, 1) if speed_mb_s is not None else None,
+            "eta_min": eta_min,
+            "verified_files": len(verified_files),
+            "all_verified": all_verified,
+        }
+
+    return {
+        "worker_id": worker_id,
+        "worker_status": worker_status,
+        "gpu_name": gpu_name,
+        "dph_total": round(float(dph_total), 3) if isinstance(dph_total, (int, float)) else None,
+        "phase": phase,
+        "phase_label": _PHASE_LABELS.get(phase, phase),
+        "status_msg": (str(status_msg).strip()[:240] if status_msg else None),
+        "download": download,
+        "fatal_error": fatal_error,
+        "restarts": restarts,
+        "recent_logs": recent_logs[-10:],
+        "updated_at": time.time(),
+    }
 
 
 class Shim:
@@ -149,6 +373,8 @@ class Shim:
         self._injected_endpoint = endpoint is not None
         self._endpoint_lock = asyncio.Lock()
         self._ep_meta, self._ep_meta_at, self._ep_meta_lock = None, 0.0, asyncio.Lock()
+        self._workers_cache, self._workers_cache_at, self._workers_lock = None, 0.0, asyncio.Lock()
+        self._boot_cache, self._boot_cache_at, self._boot_lock = None, 0.0, asyncio.Lock()
         self._wake_lock = asyncio.Lock()
         self._wake_inflight = False
         self._wake_error = None
@@ -400,6 +626,101 @@ class Shim:
             return "waking"
         return "sleeping"
 
+    async def _get_endpoint_workers(self, force=False):
+        now = time.time()
+        ttl = max(0.0, float(self.cfg.workers_cache_ttl))
+        if not force and ttl > 0 and self._workers_cache is not None and (now - self._workers_cache_at) < ttl:
+            return self._workers_cache, None, False
+        async with self._workers_lock:
+            now = time.time()
+            if not force and ttl > 0 and self._workers_cache is not None and (now - self._workers_cache_at) < ttl:
+                return self._workers_cache, None, False
+            try:
+                workers = await self.client.get_endpoint_workers(await self.endpoint())
+                self._workers_cache = workers
+                self._workers_cache_at = time.time()
+                return workers, None, False
+            except Exception as e:
+                err = str(e)[:300]
+                if self._workers_cache is not None and (time.time() - self._workers_cache_at) < 120.0:
+                    return self._workers_cache, err, True
+                return [], err, False
+
+    def _fetch_boot_snapshot(self, worker_id, worker_status):
+        status_msg = None
+        gpu_name = None
+        dph_total = None
+        log_text = ""
+        if self._vast is not None:
+            show_fn = getattr(self._vast, "show_instance", None)
+            if callable(show_fn):
+                try:
+                    inst = show_fn(id=int(worker_id))
+                    if isinstance(inst, dict):
+                        row = inst.get("instances") if isinstance(inst.get("instances"), dict) else inst
+                        status_msg = row.get("status_msg")
+                        gpu_name = row.get("gpu_name")
+                        dph_total = row.get("dph_total")
+                except Exception:
+                    pass
+            logs_fn = getattr(self._vast, "logs", None)
+            if callable(logs_fn):
+                try:
+                    log_text = _log_text(logs_fn(int(worker_id), tail="200"))
+                except Exception:
+                    pass
+        return parse_boot_logs(
+            log_text,
+            status_msg=status_msg,
+            worker_id=worker_id,
+            worker_status=worker_status,
+            gpu_name=gpu_name,
+            dph_total=dph_total,
+        )
+
+    async def _get_boot_progress(self, workers):
+        booting = next(
+            (w for w in workers if not self._worker_ready(w) and not self._worker_sleeping(w)),
+            None,
+        )
+        if booting is None:
+            self._boot_cache = None
+            self._boot_cache_at = 0.0
+            return None
+        wid = getattr(booting, "id", None) if not isinstance(booting, dict) else booting.get("id")
+        wstatus = getattr(booting, "status", None) if not isinstance(booting, dict) else booting.get("status")
+        if wid is None:
+            return None
+        now = time.time()
+        ttl = max(1.0, float(self.cfg.boot_log_ttl))
+        if (
+            self._boot_cache is not None
+            and self._boot_cache.get("worker_id") == wid
+            and (now - self._boot_cache_at) < ttl
+        ):
+            return self._boot_cache
+        if self._vast is None or (
+            not callable(getattr(self._vast, "logs", None))
+            and not callable(getattr(self._vast, "show_instance", None))
+        ):
+            return parse_boot_logs("", worker_id=wid, worker_status=wstatus)
+        async with self._boot_lock:
+            now = time.time()
+            if (
+                self._boot_cache is not None
+                and self._boot_cache.get("worker_id") == wid
+                and (now - self._boot_cache_at) < ttl
+            ):
+                return self._boot_cache
+            try:
+                snap = await asyncio.to_thread(self._fetch_boot_snapshot, wid, wstatus)
+                self._boot_cache = snap
+                self._boot_cache_at = time.time()
+                return snap
+            except Exception as e:
+                log.debug("boot log scrape failed for worker %s: %s", wid, e)
+                return self._boot_cache or parse_boot_logs("", worker_id=wid, worker_status=wstatus)
+
     async def status(self, request):
         if not self._authorized(request):
             return web.json_response(_error_body(401, "unauthorized"), status=401)
@@ -413,12 +734,16 @@ class Shim:
             "shim": self.stats,
             **self._activity_fields(),
         }
-        workers = []
-        try:
-            workers = await self.client.get_endpoint_workers(await self.endpoint())
-            out["workers"] = [asdict(w) for w in workers]
-        except Exception as e:
-            out["workers_error"] = str(e)
+        workers, workers_err, workers_stale = await self._get_endpoint_workers()
+        if workers or not workers_err:
+            out["workers"] = [self._serialize_worker(w) for w in workers]
+        if workers_err:
+            out["workers_error"] = workers_err
+        if workers_stale:
+            out["workers_stale"] = True
+        boot = await self._get_boot_progress(workers)
+        if boot is not None:
+            out["boot"] = boot
         wake_inflight = self._wake_inflight
         out["wake_inflight"] = wake_inflight
         if self._wake_error:
@@ -473,14 +798,16 @@ class Shim:
                **({"endpoint_config": ep_config} if ep_config else {}),
                **({"inactivity_timeout": ep_config["inactivity_timeout"]} if "inactivity_timeout" in ep_config else {}),
                **self._activity_fields()}
-        running = False
-        workers = []
-        try:
-            workers = await self.client.get_endpoint_workers(await self.endpoint())
-            out["workers"] = [self._serialize_worker(w) for w in workers]
-            running = any(self._worker_ready(w) for w in workers)
-        except Exception as e:
-            out["workers_error"] = str(e)[:300]
+        workers, workers_err, workers_stale = await self._get_endpoint_workers()
+        out["workers"] = [self._serialize_worker(w) for w in workers]
+        running = any(self._worker_ready(w) for w in workers)
+        if workers_err:
+            out["workers_error"] = workers_err
+        if workers_stale:
+            out["workers_stale"] = True
+        boot = await self._get_boot_progress(workers)
+        if boot is not None:
+            out["boot"] = boot
         wake_inflight = self._wake_inflight
         out["wake_inflight"] = wake_inflight
         if self._wake_error:
@@ -509,7 +836,7 @@ class Shim:
                     return
                 # Only a worker the autoscaler lists as ready/active: a routed
                 # request with none up would start one.
-                workers = await self.client.get_endpoint_workers(await self.endpoint())
+                workers, _, _ = await self._get_endpoint_workers()
                 if not any(self._worker_ready(w) for w in workers):
                     return
                 result = await self._dispatch("/orch/info", {}, False, cost=1, timeout=self.cfg.info_timeout)
@@ -796,7 +1123,16 @@ class Shim:
                 self._ok(t0, wait_s)
                 self._after_work()
                 await resp.write_eof()
-            except (ConnectionResetError, asyncio.CancelledError):
+            except ConnectionResetError:
+                log.info("client went away; cancelling request")
+                task.cancel()
+                if upstream is not None:
+                    try:
+                        await upstream.aclose()
+                    except Exception:
+                        pass
+                return resp
+            except asyncio.CancelledError:
                 log.info("client went away; cancelling request")
                 task.cancel()
                 if upstream is not None:

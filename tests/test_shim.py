@@ -571,6 +571,72 @@ async def main():
         ok("POST /sleep/cancel aborts drain and keeps endpoint active")
     await runner.cleanup()
 
+    # parse_boot_logs + workers cache 429 stale fallback + live boot telemetry in /info.json
+    parsed = shim_mod.parse_boot_logs(
+        "\n".join([
+            "[00:52:31] [boot] boot start (orch ref abc)",
+            "[00:52:44] [fetch] 33.0 GiB to download, budget DOWNLOAD_MAX_S=3600s",
+            "[00:52:44] [fetch] repo@rev:Model.strata — 21.08 GiB, sha256 deadbeef",
+            "[00:53:14] [fetch] Model.strata: 17.96/21.08 GiB (85%), 642.9 MB/s, ~0 min left",
+        ]),
+        status_msg="success, running image",
+        worker_id=65924808,
+        worker_status="model_loading",
+        gpu_name="RTX PRO 4000",
+        dph_total=0.262,
+    )
+    assert parsed["phase"] == "downloading", parsed
+    assert parsed["download"]["file_pct"] == 85, parsed
+    assert parsed["download"]["overall_pct"] == 54, parsed
+    assert parsed["download"]["speed_mb_s"] == 642.9, parsed
+
+    crash_parsed = shim_mod.parse_boot_logs(
+        "\n".join([
+            "[01:01:00] [boot] boot start (orch ref abc)",
+            "[01:02:01] [boot] ORCH_FATAL: smoke test failed",
+            "[01:02:11] [boot] boot start (orch ref abc)",
+            "[01:02:13] [fetch] Model.strata: already verified, skipping",
+        ]),
+        worker_id=65925665,
+        worker_status="model_loading",
+    )
+    assert crash_parsed["restarts"] == 2 and "ORCH_FATAL" in (crash_parsed["fatal_error"] or ""), crash_parsed
+    ok("parse_boot_logs extracts download %, speed, ETA, restarts, and ORCH_FATAL")
+
+    class BootVast(FakeVast):
+        def show_instance(self, id=None):
+            return {"status_msg": "success, running image", "gpu_name": "RTX PRO 4000", "dph_total": 0.262}
+
+        def logs(self, iid, tail="200"):
+            return (
+                "[00:52:31] [boot] boot start\n"
+                "[00:52:44] [fetch] 33.0 GiB to download\n"
+                "[00:52:44] [fetch] repo@rev:Model.strata — 21.08 GiB, sha256 deadbeef\n"
+                "[00:53:14] [fetch] Model.strata: 16.5/21.08 GiB (78%), 500.0 MB/s, ~1 min left\n"
+            )
+
+    fake.workers = [{"id": 999, "status": "model_loading", "reqs_working": 0}]
+    s, runner = await make_shim(vast_client=BootVast(state="active"), workers_cache_ttl=0.05, boot_log_ttl=0.05)
+    async with ClientSession() as http:
+        async with http.get(base + "/info.json") as r:
+            info = await r.json()
+        assert info["state"] == "waking" and info["boot"]["phase"] == "downloading", info
+        assert info["boot"]["download"]["file_pct"] == 78 and info["boot"]["gpu_name"] == "RTX PRO 4000", info
+
+        # Simulate Vast HTTP 429 on next poll: cached worker must be preserved (workers_stale=True)
+        orig_get = s.client.get_endpoint_workers
+        async def _rate_limited(_ep):
+            raise RuntimeError("HTTP 429 - API requests too frequent")
+        s.client.get_endpoint_workers = _rate_limited
+        await asyncio.sleep(0.06)
+        async with http.get(base + "/info.json") as r:
+            info2 = await r.json()
+        s.client.get_endpoint_workers = orig_get
+        assert info2["state"] == "waking" and info2.get("workers_stale") is True and len(info2["workers"]) == 1, info2
+        assert "429" in info2.get("workers_error", ""), info2
+    ok("/info.json exposes live boot progress and preserves cached workers on HTTP 429")
+    await runner.cleanup()
+
     await frunner.cleanup()
     print(f"---- {len(PASSED)} passed")
 
